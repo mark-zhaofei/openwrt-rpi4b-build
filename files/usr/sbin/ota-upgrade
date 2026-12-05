@@ -1,0 +1,60 @@
+#!/bin/sh
+# OTA upgrade over WiFi/ethernet — download firmware from GitHub Releases and sysupgrade.
+#
+# Usage:
+#   ota-upgrade                      # upgrade to latest Release
+#   ota-upgrade --check              # only compare versions, do not flash
+#   ota-upgrade <version|latest>     # upgrade to a specific tag
+#
+# Why Releases: GitHub Actions artifacts need a login token; Releases are
+# publicly downloadable with plain curl from the board itself.
+#
+# Steps performed:
+#   1. fetch latest Release tag + asset list from api.github.com
+#   2. download squashfs-sysupgrade image to /tmp and verify sha256
+#   3. run sysupgrade (config is preserved automatically)
+#
+# Safety: run `sysupgrade -b /tmp/backup.tar.gz` first and copy it off-board
+# if you want a config backup outside the device.
+
+set -e
+REPO="mark-zhaofei/openwrt-rpi4b-build"
+ASSET="openwrt-bcm27xx-bcm2711-rpi-4-squashfs-sysupgrade.img.gz"
+API="https://api.github.com/repos/${REPO}/releases"
+
+MODE="${1:-latest}"
+
+echo "==> fetching latest release info"
+REL_JSON=$(curl -sS -m 20 "${API}/${MODE}")
+TAG=$(printf '%s' "$REL_JSON" | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$TAG" ] || { echo "ERROR: no release found"; exit 1; }
+
+CURRENT=$(cat /etc/openwrt_build_id 2>/dev/null || grep DISTRIB_REVISION /etc/openwrt_release | cut -d"'" -f2)
+echo "    current: $CURRENT"
+echo "    release: $TAG"
+
+if [ "$MODE" = "--check" ]; then
+    echo "==> check only, exit"
+    exit 0
+fi
+
+echo "==> downloading $ASSET from release $TAG"
+URL=$(printf '%s' "$REL_JSON" | grep -o "\"browser_download_url\": *\"[^\"]*${ASSET}\"" | head -1 | cut -d'"' -f4)
+[ -n "$URL" ] || { echo "ERROR: asset $ASSET not found in release $TAG"; exit 1; }
+
+curl -sSL --retry 3 -o /tmp/ota-firmware.img.gz "$URL"
+ls -la /tmp/ota-firmware.img.gz
+
+echo "==> verifying sha256"
+WANT_SHA=$(curl -sSL --retry 3 "${URL%.img.gz}.img.gz.sha256" 2>/dev/null | awk '{print $1}')
+if [ -n "$WANT_SHA" ]; then
+    GOT_SHA=$(sha256sum /tmp/ota-firmware.img.gz | awk '{print $1}')
+    [ "$GOT_SHA" = "$WANT_SHA" ] || { echo "ERROR: sha256 mismatch"; exit 1; }
+    echo "    sha256 OK: $GOT_SHA"
+else
+    echo "    (no .sha256 asset, skipping verify)"
+fi
+
+echo "==> starting sysupgrade (board will reboot in ~1-2 min)"
+echo "    WiFi STA will reconnect automatically; IP stays the same if config preserved."
+sysupgrade -v /tmp/ota-firmware.img.gz
