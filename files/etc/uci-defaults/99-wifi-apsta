@@ -29,11 +29,15 @@ for s in $(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)\.mode='sta'.*/\
 done
 
 uci -q batch <<EOF
-# ---- radio: auto channel so AP follows STA ---------------------------
+# ---- radio: fixed initial channel ------------------------------------
+# brcmfmac/CYW43455 does not support hostapd ACS survey collection, so
+# channel='auto' makes hostapd fail with "ACS: Unable to collect survey data".
+# Start on channel 1; when STA associates, the driver still moves the radio
+# to the upstream AP's channel as required by the single-radio hardware.
 set wireless.radio0.disabled='0'
 set wireless.radio0.country='CN'
 set wireless.radio0.band='2g'
-set wireless.radio0.channel='auto'
+set wireless.radio0.channel='1'
 set wireless.radio0.htmode='HT20'
 set wireless.radio0.cell_density='0'
 
@@ -45,6 +49,9 @@ set wireless.default_radio0.encryption='psk2'
 set wireless.default_radio0.key='12345678'
 
 # ---- STA interface (joins upstream WiFi) -----------------------------
+# The named section MUST be created explicitly before setting options;
+# otherwise `uci -q set wireless.wifista.device=...` fails silently.
+set wireless.wifista='wifi-iface'
 set wireless.wifista.device='radio0'
 set wireless.wifista.network='wwan'
 set wireless.wifista.mode='sta'

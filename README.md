@@ -127,9 +127,9 @@ Windows 下可用 [Raspberry Pi Imager](https://www.raspberrypi.com/software/) �
 
 板载 CYW43455 是**单射频**，brcmfmac 支持 AP+STA 并发，但两者必须共用同一信道：
 
-- 开机时 AP `OpenWRT-RPi4B` 先起来（2.4 GHz / auto）。
-- STA 连上 `mark-test` 后，radio 信道被上级热点锁定，AP 会**自动切到同一信道**。
-- 所以 AP 的实际信道取决于 PC 热点，不是固定的——这是硬件限制，属正常现象。
+- 开机时 AP `OpenWRT-RPi4B` 先起来，固定使用 **2.4 GHz 信道 1**。
+- **不能设 `channel=auto`**：brcmfmac/CYW43455 不支持 hostapd ACS 所需的 survey 数据采集，会导致 `ACS: Unable to collect survey data`、热点启动失败。
+- STA 连上 `mark-test` 后，radio 信道被上级热点锁定，AP 会**自动切到同一信道**；这是单射频硬件限制，属正常现象。
 - STA 拿到 IP 后位于 `wwan` 接口，通过 NAT 共享给 LAN/AP 侧设备；板子和连 AP 的电脑都能借 PC 热点上网。
 
 ### 多热点自动切换（STA failover）

@@ -46,6 +46,8 @@ OpenWRT 24.10 的 `target/linux/bcm27xx/image/cmdline.txt` 默认含 `console=se
 | STA | `mark-test` | `87654321` | `wwan` 接口，DHCP，NAT 共享给 LAN |
 
 > **单射频约束**：CYW43455 只有一个射频，AP 与 STA 必须同信道。STA 连上 `mark-test` 后，AP 会自动切到该热点所在信道——这是硬件限制，不是故障。
+>
+> **注意**：AP 初始信道必须固定为 `1`，不能设为 `auto`。brcmfmac 不支持 hostapd 的 ACS 自动选信道，会报 `ACS: Unable to collect survey data` 并导致热点起不来。
 
 电脑连上 `OpenWRT-RPi4B` 后：
 
