@@ -67,7 +67,7 @@ discover)
 		rm -f "$xml"
 	done
 	json_header
-	echo "{\"ok\":true,\"count\":$i,\"devices\":$list,\"board\":\"$BOARD_IP\"}"
+	echo "{\"ok\":true,\"count\":$i,\"devices\":$list],\"board\":\"$BOARD_IP\"}"
 	;;
 devices)
 	# return cached list without rescanning
@@ -78,7 +78,7 @@ devices)
 		i=$((i+1))
 	done < "$CACHE"
 	json_header
-	echo "{\"ok\":true,\"count\":$i,\"devices\":$list}"
+	echo "{\"ok\":true,\"count\":$i,\"devices\":$list]}"
 	;;
 scan)
 	list="["; i=0
@@ -90,7 +90,7 @@ scan)
 		i=$((i+1))
 	done
 	json_header
-	echo "{\"ok\":true,\"count\":$i,\"tracks\":$list}"
+	echo "{\"ok\":true,\"count\":$i,\"tracks\":$list]}"
 	;;
 play)
 	DEV=$(get_param device); FILE=$(get_param file)
