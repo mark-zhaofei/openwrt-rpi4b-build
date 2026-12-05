@@ -1,8 +1,9 @@
 # Web terminal - opens a real shell in the browser (adb-shell equivalent).
-# Access: http://192.168.1.1:7681  (login: root)
-# Bound to LAN interface only; never expose to WAN.
+# Access: http://<board-ip>:7681  (login: root)
+# Listens on all interfaces: in STA-only mode the WiFi (wwan) is the only
+# debug channel, so binding to br-lan would make it unreachable.
+# Still protected: firewall rule Allow-WebTerm-Wifi + ttyd login prompt.
 config ttyd main
 	option enable '1'
 	option port '7681'
-	option interface '@lan'
 	option command '/bin/login'
