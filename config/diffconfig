@@ -39,6 +39,8 @@ CONFIG_PACKAGE_screen=y
 
 # ---- LuCI web UI (Chinese) -------------------------------------------
 CONFIG_PACKAGE_luci=y
-# LuCI 24.10 language code is zh_Hans (not the old zh-cn)
-CONFIG_PACKAGE_luci-i18n-base-zh_Hans=y
+# LuCI 24.10: package name uses alias zh-cn, but is HIDDEN and gated by LUCI_LANG_zh_Hans.
+# Both are required or make defconfig drops the Chinese language pack.
+CONFIG_LUCI_LANG_zh_Hans=y
+CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
 CONFIG_PACKAGE_luci-theme-bootstrap=y

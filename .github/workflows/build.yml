@@ -109,12 +109,13 @@ jobs:
           grep -E '^CONFIG_TARGET_(bcm27xx|DEVICE_bcm27xx)' .config
           echo "### Package sanity check ###"
           MISSING=0
-          for pkg in dropbear openssh-sftp-server ttyd luci-app-ttyd gdb gdbserver strace tcpdump htop lsof vim bash curl ca-certificates rsync socat screen luci luci-i18n-base-zh_Hans; do
+          for pkg in dropbear openssh-sftp-server ttyd luci-app-ttyd gdb gdbserver strace tcpdump htop lsof vim bash curl ca-certificates rsync socat screen luci luci-i18n-base-zh-cn; do
             if ! grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
               echo "::error::Package '$pkg' was NOT selected - build will miss it"
               MISSING=$((MISSING+1))
             fi
           done
+          grep -q '^CONFIG_LUCI_LANG_zh_Hans=y$' .config || { echo "::error::CONFIG_LUCI_LANG_zh_Hans not set - LuCI Chinese pack will be dropped"; MISSING=$((MISSING+1)); }
           echo "Selected packages: $(grep -c '^CONFIG_PACKAGE_.*=y$' .config)"
           echo "Missing required packages: $MISSING"
           [ "$MISSING" -eq 0 ] || { echo "Aborting: required packages missing from .config"; exit 1; }
