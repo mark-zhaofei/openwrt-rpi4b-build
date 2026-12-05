@@ -23,6 +23,8 @@ ASSET="openwrt-bcm27xx-bcm2711-rpi-4-squashfs-sysupgrade.img.gz"
 API="https://api.github.com/repos/${REPO}/releases"
 
 MODE="${1:-latest}"
+CHECK_ONLY=0
+[ "$MODE" = "--check" ] && { CHECK_ONLY=1; MODE="latest"; }
 
 echo "==> fetching latest release info"
 REL_JSON=$(curl -sS -m 20 "${API}/${MODE}")
@@ -33,7 +35,7 @@ CURRENT=$(cat /etc/openwrt_build_id 2>/dev/null || grep DISTRIB_REVISION /etc/op
 echo "    current: $CURRENT"
 echo "    release: $TAG"
 
-if [ "$MODE" = "--check" ]; then
+if [ "$CHECK_ONLY" = "1" ]; then
     echo "==> check only, exit"
     exit 0
 fi
