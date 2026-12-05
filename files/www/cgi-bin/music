@@ -1,0 +1,136 @@
+#!/bin/bash
+# MusicBox CGI - control DLNA renderers (e.g. Xiaomi speaker) from a web UI.
+# URL: http://<board>/cgi-bin/music?action=...
+# Requires: bluez not needed; uses bash /dev/udp for SSDP + curl for SOAP.
+BOARD_IP=$(ip -4 addr show phy0-sta0 2>/dev/null | grep -oE 'inet [0-9.]+' | awk '{print $2}')
+[ -z "$BOARD_IP" ] && BOARD_IP=$(ip -4 addr show eth0 2>/dev/null | grep -oE 'inet [0-9.]+' | awk '{print $2}')
+[ -z "$BOARD_IP" ] && BOARD_IP="192.168.31.92"
+MUSIC_DIR="/mnt/music"
+CACHE="/tmp/dlna_renderers.txt"
+
+get_param() { # $1=name
+	echo "$QUERY_STRING" | tr '&?' '\n\n' | grep "^$1=" | head -1 | cut -d= -f2- | sed 's/+/ /g;s/%2f/\//g;s/%2F/\//g;s/%3a/:/g;s/%3A/:/g'
+}
+
+soap() { # $1=controlURL $2=action $3=body-args
+	local soapact="\"urn:schemas-upnp-org:service:AVTransport:1#$2\""
+	local body="<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:$2 xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">$3</u:$2></s:Body></s:Envelope>"
+	curl -s --max-time 8 -X POST -H "Content-Type: text/xml; charset=\"utf-8\"" -H "SOAPACTION: $soapact" --data "$body" "$1"
+}
+
+soap_volume() { # $1=controlURL(RC) $2=volume
+	local soapact="\"urn:schemas-upnp-org:service:RenderingControl:1#SetVolume\""
+	local body="<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:SetVolume xmlns:u=\"urn:schemas-upnp-org:service:RenderingControl:1\"><InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>$2</DesiredVolume></u:SetVolume></s:Body></s:Envelope>"
+	curl -s --max-time 8 -X POST -H "Content-Type: text/xml; charset=\"utf-8\"" -H "SOAPACTION: $soapact" --data "$body" "$1"
+}
+
+# extract controlURL of a service from device description XML
+extract_url() { # $1=xml-file $2=service-type-fragment $3=base-url
+	sed 's/></>\n</g' "$1" | awk -v svc="$2" '
+		$0 ~ "<serviceType>[^<]*"svc {
+			flag=1; next
+		}
+		flag && /<controlURL>/ {
+			gsub(/.*<controlURL>/,""); gsub(/<\/controlURL>.*/,"")
+			print; flag=0
+		}
+	' | head -1
+}
+
+json_header() { echo -en "Content-Type: application/json\r\n\r\n"; }
+
+case "$(get_param action)" in
+discover)
+	# SSDP M-SEARCH for AVTransport renderers
+	locs=$(bash -c '
+		exec 3<>/dev/udp/239.255.255.250/1900 || exit 1
+		printf "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 5\r\nST: urn:schemas-upnp-org:service:AVTransport:1\r\n\r\n" >&3
+		timeout 8 cat <&3
+	' 2>/dev/null | grep -i "^LOCATION:" | sed 's/^[Ll]ocation:[[:space:]]*//' | sort -u)
+	: > "$CACHE"
+	i=0
+	list="["
+	for loc in $locs; do
+		xml="/tmp/dlna_dev_$i.xml"
+		curl -s --max-time 5 "$loc" -o "$xml" || continue
+		name=$(sed 's/></>\n</g' "$xml" | grep -A 0 "<friendlyName>" | head -1 | sed 's/.*<friendlyName>//;s/<\/friendlyName>.*//' | tr -d '\r')
+		av=$(extract_url "$xml" "AVTransport:1" "$loc")
+		rc=$(extract_url "$xml" "RenderingControl:1" "$loc")
+		# resolve relative control URLs against device base path
+		base=$(echo "$loc" | sed 's|/[^/]*$||')
+		case "$av" in http*) ;; /*) av="$base$av" ;; "") continue ;; esac
+		case "$rc" in http*) ;; /*) rc="$base$rc" ;; "") rc="" ;; esac
+		[ $i -gt 0 ] && list="$list,"
+		list="$list{\"name\":\"$name\",\"av\":\"$av\",\"rc\":\"$rc\",\"loc\":\"$loc\"}"
+		echo "$i|$name|$av|$rc" >> "$CACHE"
+		i=$((i+1))
+		rm -f "$xml"
+	done
+	json_header
+	echo "{\"ok\":true,\"count\":$i,\"devices\":$list,\"board\":\"$BOARD_IP\"}"
+	;;
+devices)
+	# return cached list without rescanning
+	list="["; i=0
+	while IFS='|' read -r idx name av rc; do
+		[ $i -gt 0 ] && list="$list,"
+		list="$list{\"name\":\"$name\",\"av\":\"$av\",\"rc\":\"$rc\"}"
+		i=$((i+1))
+	done < "$CACHE"
+	json_header
+	echo "{\"ok\":true,\"count\":$i,\"devices\":$list}"
+	;;
+scan)
+	list="["; i=0
+	for f in "$MUSIC_DIR"/*; do
+		[ -f "$f" ] || continue
+		fn=$(basename "$f")
+		[ $i -gt 0 ] && list="$list,"
+		list="$list{\"file\":\"$fn\",\"url\":\"http://$BOARD_IP/music/$fn\"}"
+		i=$((i+1))
+	done
+	json_header
+	echo "{\"ok\":true,\"count\":$i,\"tracks\":$list}"
+	;;
+play)
+	DEV=$(get_param device); FILE=$(get_param file)
+	URL=$(get_param url); [ -z "$URL" ] && URL="http://$BOARD_IP/music/$FILE"
+	LINE=$(grep "^$DEV|" "$CACHE" | head -1)
+	AV=$(echo "$LINE" | cut -d'|' -f3)
+	if [ -z "$AV" ]; then json_header; echo "{\"ok\":false,\"error\":\"no device $DEV, run discover\"}"; exit 0; fi
+	R1=$(soap "$AV" SetAVTransportURI "<InstanceID>0</InstanceID><CurrentURI>$URL</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
+	sleep 1
+	R2=$(soap "$AV" Play "<InstanceID>0</InstanceID><Speed>1</Speed>")
+	ERR=$(echo "$R1$R2" | grep -c "<u:PlayResponse\|<u:SetAVTransportURIResponse")
+	json_header
+	echo "{\"ok\":true,\"file\":\"$URL\",\"resp\":$ERR}"
+	;;
+stop)
+	DEV=$(get_param device); AV=$(grep "^$DEV|" "$CACHE" | head -1 | cut -d'|' -f3)
+	json_header; echo "{\"ok\":true,\"resp\":\"$(soap "$AV" Stop "<InstanceID>0</InstanceID>")\"}"
+	;;
+pause)
+	DEV=$(get_param device); AV=$(grep "^$DEV|" "$CACHE" | head -1 | cut -d'|' -f3)
+	json_header; echo "{\"ok\":true,\"resp\":\"$(soap "$AV" Pause "<InstanceID>0</InstanceID>")\"}"
+	;;
+volume)
+	DEV=$(get_param device); V=$(get_param value); RC=$(grep "^$DEV|" "$CACHE" | head -1 | cut -d'|' -f4)
+	if [ -z "$RC" ]; then json_header; echo "{\"ok\":false,\"error\":\"no RenderingControl\"}"; exit 0; fi
+	json_header; echo "{\"ok\":true,\"resp\":\"$(soap_volume "$RC" "$V")\"}"
+	;;
+status)
+	DEV=$(get_param device); AV=$(grep "^$DEV|" "$CACHE" | head -1 | cut -d'|' -f3)
+	soapact="\"urn:schemas-upnp-org:service:AVTransport:1#GetPositionInfo\""
+	body="<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:GetPositionInfo xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\"><InstanceID>0</InstanceID></u:GetPositionInfo></s:Body></s:Envelope>"
+	R=$(curl -s --max-time 6 -X POST -H "Content-Type: text/xml; charset=\"utf-8\"" -H "SOAPACTION: $soapact" --data "$body" "$AV")
+	TRACK=$(echo "$R" | sed 's/.*<TrackURI>//;s/<\/TrackURI>.*//' | head -1)
+	POS=$(echo "$R" | sed 's/.*<RelTime>//;s/<\/RelTime>.*//' | head -1)
+	STATE=$(echo "$R" | sed 's/.*<CurrentTransportState>//;s/<\/CurrentTransportState>.*//' | head -1)
+	json_header
+	echo "{\"ok\":true,\"state\":\"$STATE\",\"track\":\"$TRACK\",\"pos\":\"$POS\"}"
+	;;
+*)
+	json_header
+	echo "{\"ok\":false,\"error\":\"unknown action\"}"
+	;;
+esac

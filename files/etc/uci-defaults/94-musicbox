@@ -1,0 +1,36 @@
+#!/bin/sh
+# MusicBox: DLNA music server + web control UI (docs/MUSICBOX.md).
+# - minidlna serves /mnt/music (album library for Xiao AI app / any DLNA client)
+# - /www/music.html + /www/cgi-bin/music: web UI that pushes files to a DLNA
+#   renderer (e.g. Xiaomi speaker) via UPnP AVTransport SOAP
+# - uhttpd must follow /www/music symlink to /mnt/music (song direct URLs)
+
+mkdir -p /mnt/music
+[ -e /www/music ] || ln -s /mnt/music /www/music
+
+uci -q set minidlna.config.enabled='1'
+uci -q set minidlna.config.friendly_name='OpenWRT-MusicBox'
+uci -q delete minidlna.config.media_dir 2>/dev/null
+uci -q add_list minidlna.config.media_dir='/mnt/music'
+uci -q commit minidlna
+
+# Firewall: speaker needs to fetch songs from the board; SSDP multicast in.
+add_rule() {
+	if ! uci -q get firewall | grep -q "name='$1'"; then
+		uci -q add firewall rule
+		uci -q set firewall.@rule[-1].name="$1"
+		uci -q set firewall.@rule[-1].src='wan'
+		uci -q set firewall.@rule[-1].proto="$2"
+		uci -q set firewall.@rule[-1].dest_port="$3"
+		uci -q set firewall.@rule[-1].target='ACCEPT'
+	fi
+}
+add_rule Allow-DLNA-Media wan tcp 8200
+add_rule Allow-SSDP wan udp 1900
+uci -q commit firewall
+
+/etc/init.d/minidlna enable 2>/dev/null || true
+/etc/init.d/minidlna restart 2>/dev/null || true
+/etc/init.d/firewall restart 2>/dev/null || true
+
+exit 0

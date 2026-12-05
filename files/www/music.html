@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>🎵 OpenWRT 音乐盒</title>
+<style>
+  :root { --bg:#f4f6fb; --card:#fff; --ink:#1e2a38; --pri:#2563eb; --ok:#16a34a; --warn:#dc2626; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--ink); min-height:100vh; display:flex; justify-content:center; padding:24px 12px; }
+  .wrap { width:100%; max-width:480px; }
+  h1 { font-size:22px; margin-bottom:16px; }
+  .card { background:var(--card); border-radius:14px; padding:16px; margin-bottom:14px; box-shadow:0 2px 8px rgba(30,42,56,.08); }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  button { border:none; border-radius:10px; padding:10px 14px; font-size:15px; cursor:pointer; background:#e5eaf2; color:var(--ink); transition:.15s; }
+  button:hover { filter:brightness(.95); }
+  button.pri { background:var(--pri); color:#fff; }
+  button.ok { background:var(--ok); color:#fff; }
+  button.warn { background:var(--warn); color:#fff; }
+  button.big { font-size:20px; padding:14px 0; flex:1; }
+  #devlist, #tracks { margin-top:10px; display:flex; flex-direction:column; gap:6px; }
+  .item { padding:10px 12px; border-radius:10px; background:#f0f4fa; cursor:pointer; font-size:15px; display:flex; justify-content:space-between; align-items:center; }
+  .item:hover { background:#e2eaf6; }
+  .item.sel { background:var(--pri); color:#fff; }
+  #now { font-size:14px; color:#5a6a7d; margin-top:8px; min-height:18px; }
+  #status { font-size:13px; color:#5a6a7d; }
+  .vol { display:flex; gap:8px; align-items:center; margin-top:10px; }
+  .vol button { width:44px; }
+  #volval { font-size:18px; font-weight:600; min-width:56px; text-align:center; }
+  .hint { font-size:12px; color:#8a97a8; margin-top:6px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🎵 树莓派音乐盒</h1>
+
+  <div class="card">
+    <div class="row">
+      <button class="pri" onclick="discover()">🔍 发现音箱</button>
+      <span id="status">点击"发现音箱"开始</span>
+    </div>
+    <div id="devlist"></div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <button onclick="scan()">📂 刷新曲目</button>
+      <span id="libinfo"></span>
+    </div>
+    <div id="tracks"></div>
+    <div class="hint">曲目目录：板子 /mnt/music（可放 MP3/WAV，USB 盘挂载后改软链即可）</div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <button class="ok big" onclick="ctl('play')">▶ 播放</button>
+      <button class="big" onclick="ctl('pause')">⏸ 暂停</button>
+      <button class="warn big" onclick="ctl('stop')">⏹ 停止</button>
+    </div>
+    <div class="vol">
+      <button onclick="vol(-5)">−</button>
+      <span id="volval">--</span>
+      <button onclick="vol(5)">＋</button>
+      <button onclick="getStatus()">状态</button>
+    </div>
+    <div id="now"></div>
+  </div>
+</div>
+<script>
+let devices=[], selDev=null, selTrack=null, volv=null;
+
+async function api(q){
+  const r = await fetch('/cgi-bin/music?'+q);
+  return r.json();
+}
+function status(s){ document.getElementById('status').textContent = s; }
+
+async function discover(){
+  status('正在扫描局域网...');
+  const d = await api('action=discover');
+  devices = d.devices||[];
+  const el = document.getElementById('devlist');
+  el.innerHTML = devices.length? '' : '<div class="hint">未发现任何 DLNA 音箱。请确认：音箱已开机联网、且已进入"蓝牙/Aux/DLNA"可被发现模式。</div>';
+  devices.forEach((x,i)=>{
+    const div = document.createElement('div');
+    div.className='item'; div.textContent='🔊 '+x.name;
+    div.onclick=()=>{ selDev=i; [...el.children].forEach(c=>c.classList.remove('sel')); div.classList.add('sel'); };
+    el.appendChild(div);
+  });
+  if(devices.length) el.children[0].click();
+  status('发现 '+d.count+' 台设备');
+}
+
+async function scan(){
+  const d = await api('action=scan');
+  const el = document.getElementById('tracks');
+  el.innerHTML='';
+  (d.tracks||[]).forEach((t,i)=>{
+    const div=document.createElement('div');
+    div.className='item'; div.textContent='🎵 '+t.file;
+    div.onclick=()=>{ selTrack=t; [...el.children].forEach(c=>c.classList.remove('sel')); div.classList.add('sel');
+      if(selDev!==null) play(t); };
+    el.appendChild(div);
+  });
+  document.getElementById('libinfo').textContent = (d.count||0)+' 首';
+}
+
+async function play(t){
+  if(selDev===null){ status('请先发现并选择音箱'); return; }
+  const tr = t || selTrack;
+  if(!tr){ status('请先选择曲目'); return; }
+  status('正在投送 '+tr.file+' ...');
+  const d = await api('action=play&device='+selDev+'&url='+encodeURIComponent(tr.url));
+  document.getElementById('now').textContent = '▶ 正在播放：'+tr.file;
+  status(d.ok? '已投送到音箱' : '投放失败');
+}
+
+async function ctl(a){
+  if(selDev===null){ status('请先发现并选择音箱'); return; }
+  await api('action='+a+'&device='+selDev);
+  if(a==='stop') document.getElementById('now').textContent='';
+  if(a==='pause') document.getElementById('now').textContent='⏸ 已暂停';
+}
+
+async function vol(v){
+  if(selDev===null) return;
+  volv = (volv===null?50:Math.min(100,Math.max(0,volv+v)));
+  document.getElementById('volval').textContent = volv;
+  await api('action=volume&device='+selDev+'&value='+volv);
+}
+
+async function getStatus(){
+  if(selDev===null) return;
+  const d = await api('action=status&device='+selDev);
+  document.getElementById('now').textContent = d.state+' | '+ (d.track||'无曲目') +' @ '+ (d.pos||'');
+}
+
+// 页面加载即扫曲目 + 取缓存设备
+scan();
+api('action=devices').then(d=>{ if(d.count>0){ devices=d.devices; status('缓存有 '+d.count+' 台设备，可重新"发现音箱"刷新'); } });
+</script>
+</body>
+</html>
