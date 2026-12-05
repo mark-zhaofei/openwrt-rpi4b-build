@@ -1,0 +1,14 @@
+#!/bin/sh
+# Set Argon as the default LuCI theme (if installed).
+# The theme itself (luci-theme-argon, jerrykuku/luci-theme-argon v3.x) is NOT
+# in the official OpenWRT feeds - it must be installed via opkg:
+#   opkg install luci-theme-argon_*.ipk luci-app-argon-config_*.ipk
+# (download from https://github.com/jerrykuku/luci-theme-argon/releases)
+# This script only flips the default so a later re-flash keeps the look.
+
+if [ -d /www/luci-static/argon ]; then
+	uci -q set luci.main.mediaurlbase='/luci-static/argon'
+	uci -q commit luci
+fi
+
+exit 0
