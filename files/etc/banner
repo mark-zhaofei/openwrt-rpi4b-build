@@ -5,7 +5,9 @@
  \___/| .__/ \___|_| |_|\___/|_|  |_|
       |_|   Raspberry Pi 4B / debug build
 
-  WiFi   : SSID OpenWRT-RPi4B / key 12345678
+  WiFi AP: SSID OpenWRT-RPi4B / key 12345678  (192.168.1.0/24, same as LAN)
+  WiFi STA: joins mark-test / 87654321  (wwan DHCP, NAT to LAN)
+            NOTE: single radio - AP channel follows STA's channel!
   LAN    : 192.168.1.1  (eth0, DHCP server on)
   SSH    : ssh root@192.168.1.1   port 22  (key or password "openwrt")
   Web CLI: http://192.168.1.1:7681  (ttyd, adb-shell equivalent)

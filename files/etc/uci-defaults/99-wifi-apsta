@@ -1,0 +1,57 @@
+#!/bin/sh
+# Configure the on-board CYW43455 (brcmfmac) as simultaneous AP + STA.
+#   AP  : SSID "OpenWRT-RPi4B" / key "12345678", bridged into LAN (192.168.1.1)
+#   STA : joins an upstream WiFi (default: mark-test / 87654321) on wwan,
+#         DHCP client, NAT'd to LAN so AP clients can reach the upstream net.
+#
+# NOTE: CYW43455 is a SINGLE radio. brcmfmac supports concurrent AP+STA but
+# both must share one channel. When the STA associates, the AP automatically
+# follows the upstream AP's channel. This is a hardware limitation, not a bug.
+#
+# To join a different upstream WiFi, edit STA_SSID / STA_KEY below.
+
+STA_SSID='mark-test'
+STA_KEY='87654321'
+
+# Generate the radio section from detected hardware rather than hardcoding an
+# SDIO path that varies between kernel versions.
+if ! uci -q show wireless | grep -q '^wireless\.radio'; then
+	wifi detect > /etc/config/wireless
+fi
+
+# Remove any stale STA section from a previous run so this script is
+# idempotent (uci-defaults can re-run after a sysupgrade -n).
+for s in $(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)\.mode='sta'.*/\1/p"); do
+	uci -q delete "wireless.$s"
+done
+
+uci -q batch <<EOF
+# ---- radio: auto channel so AP follows STA ---------------------------
+set wireless.radio0.disabled='0'
+set wireless.radio0.country='CN'
+set wireless.radio0.band='2g'
+set wireless.radio0.channel='auto'
+set wireless.radio0.htmode='HT20'
+set wireless.radio0.cell_density='0'
+
+# ---- AP interface (default_radio0 from wifi detect) ------------------
+set wireless.default_radio0.network='lan'
+set wireless.default_radio0.mode='ap'
+set wireless.default_radio0.ssid='OpenWRT-RPi4B'
+set wireless.default_radio0.encryption='psk2'
+set wireless.default_radio0.key='12345678'
+
+# ---- STA interface (joins upstream WiFi) -----------------------------
+set wireless.wifista.device='radio0'
+set wireless.wifista.network='wwan'
+set wireless.wifista.mode='sta'
+set wireless.wifista.ssid='${STA_SSID}'
+set wireless.wifista.encryption='psk2'
+set wireless.wifista.key='${STA_KEY}'
+commit wireless
+EOF
+
+# Bring both interfaces up.
+wifi up >/dev/null 2>&1
+
+exit 0

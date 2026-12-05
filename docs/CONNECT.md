@@ -38,24 +38,37 @@ OpenWRT 24.10 的 `target/linux/bcm27xx/image/cmdline.txt` 默认含 `console=se
 
 ## 二、WiFi（主力通道）
 
-固件内置 `files/etc/uci-defaults/99-wifi-ap`，首次启动自动把板载 CYW43455 配成 AP：
+固件内置 `files/etc/uci-defaults/99-wifi-apsta`，首次启动把板载 CYW43455 配成 **AP + STA 并发**：
 
-| 项 | 值 |
-| --- | --- |
-| SSID | `OpenWRT-RPi4B` |
-| 密码 | `12345678` |
-| 频段 | 2.4 GHz / HT20 / auto 信道 |
-| 网络 | 桥入 LAN，与 eth0 同网段 |
-| 板子地址 | `192.168.1.1` |
+| 角色 | SSID | 密码 | 网络 |
+| --- | --- | --- | --- |
+| AP | `OpenWRT-RPi4B` | `12345678` | 桥入 LAN，板子 `192.168.1.1` |
+| STA | `mark-test` | `87654321` | `wwan` 接口，DHCP，NAT 共享给 LAN |
 
-电脑连上该 WiFi 后：
+> **单射频约束**：CYW43455 只有一个射频，AP 与 STA 必须同信道。STA 连上 `mark-test` 后，AP 会自动切到该热点所在信道——这是硬件限制，不是故障。
+
+电脑连上 `OpenWRT-RPi4B` 后：
 
 ```bash
-ssh root@192.168.1.1                       # shell（需已注入 SSH_PUBLIC_KEY）
+ssh root@192.168.1.1                       # shell（公钥免密，或密码 openwrt）
 scp openwrt-*-sysupgrade.img.gz root@192.168.1.1:/tmp/   # 传升级包
 ```
 
-浏览器打开 `http://192.168.1.1` 进入 LuCI 图形界面。
+浏览器打开 `http://192.168.1.1`（LuCI）或 `http://192.168.1.1:7681`（Web 终端）。
+
+STA 上行连通后，板子和连 AP 的电脑都能通过 PC 热点上网。验证：
+
+```sh
+ifstatus wwan        # "up" 且拿到 IP 即成功
+```
+
+改上级热点名/密码（无需重编译）：
+
+```sh
+uci set wireless.wifista.ssid='新热点'
+uci set wireless.wifista.key='新密码'
+uci commit wireless && wifi reload
+```
 
 ## 三、首次上线流程（推荐顺序）
 
@@ -72,5 +85,6 @@ ssh root@192.168.1.1 'sysupgrade -n /tmp/openwrt-bcm27xx-bcm2711-rpi-4-sysupgrad
 
 ## 四、安全提醒
 
-- 默认 WiFi 密码 `12345678` 和 root 无密码仅用于隔离实验环境；正式使用前请用串口执行 `passwd root` 并修改 `/etc/config/wireless` 里的 `key`。
+- 默认 WiFi 密码 `12345678`、STA 密码 `87654321`、root 密码 `openwrt` 仅用于隔离实验环境；正式使用前请 `passwd` 改密码并修改 `/etc/config/wireless` 里的 `key`。
 - AP 桥入 LAN，连上 WiFi 的设备与板子同网段，不要把该 WiFi 暴露在公网环境。
+- STA 连的是你的 PC 热点 `mark-test`；若该热点关闭，AP 仍正常工作，只是没有上行网络。

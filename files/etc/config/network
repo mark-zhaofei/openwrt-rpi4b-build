@@ -18,3 +18,10 @@ config interface 'lan'
 	option ipaddr '192.168.1.1'
 	option netmask '255.255.255.0'
 	option ip6assign '60'
+
+# STA uplink: DHCP client on the upstream WiFi (e.g. PC hotspot mark-test).
+# Kept separate from br-lan so the AP and eth0 stay on 192.168.1.0/24 while
+# this interface gets an address from the upstream network.
+config interface 'wwan'
+	option proto 'dhcp'
+	option metric '20'

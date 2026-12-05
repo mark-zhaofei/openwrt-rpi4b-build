@@ -1,0 +1,28 @@
+#!/bin/sh
+# Add the STA uplink (wwan) to the WAN firewall zone so that LAN/AP clients
+# are NAT'd out through the upstream WiFi (e.g. the PC hotspot).
+# Appends to the existing default firewall config without replacing it.
+
+# Idempotent: only add if not already present.
+if uci -q get firewall.@zone[1].network | grep -qx 'wwan'; then
+	exit 0
+fi
+
+# Default firewall has: @zone[0]=lan, @zone[1]=wan.
+uci -q add_list firewall.@zone[1].network='wwan' 2>/dev/null || {
+	# Fallback: find the zone named 'wan' by value if index differs.
+	z=$(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'.*/\1/p" | head -1)
+	[ -n "$z" ] && uci -q add_list "firewall.$z.network='wwan'"
+}
+uci -q commit firewall
+
+# Make sure LAN -> WAN forwarding exists (default config already has it,
+# but add defensively so an edited config does not silently block it).
+if ! uci -q show firewall | grep -q "config forwarding"; then
+	uci -q add firewall forwarding
+	uci -q set firewall.@forwarding[-1].src='lan'
+	uci -q set firewall.@forwarding[-1].dest='wan'
+	uci -q commit firewall
+fi
+
+exit 0
