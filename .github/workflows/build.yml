@@ -83,6 +83,15 @@ jobs:
           restore-keys: |
             owrt-dl-${{ inputs.openwrt_ref || 'v24.10.8' }}-
 
+      # IMPORTANT: feeds must be installed BEFORE make defconfig. Otherwise
+      # packages from the packages/luci feeds have no Config.in yet and get
+      # silently dropped from .config (e.g. ttyd, luci, htop, vim, rsync).
+      - name: Update feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
       - name: Generate .config
         working-directory: openwrt
         env:
@@ -99,18 +108,16 @@ jobs:
           echo "### Target ###"
           grep -E '^CONFIG_TARGET_(bcm27xx|DEVICE_bcm27xx)' .config
           echo "### Package sanity check ###"
+          MISSING=0
           for pkg in dropbear openssh-sftp-server ttyd luci-app-ttyd gdb gdbserver strace tcpdump htop lsof vim bash curl ca-certificates rsync socat screen luci luci-i18n-base-zh-cn; do
             if ! grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
-              echo "::warning::Package '$pkg' was not selected (may be unavailable in this branch)"
+              echo "::error::Package '$pkg' was NOT selected - build will miss it"
+              MISSING=$((MISSING+1))
             fi
           done
           echo "Selected packages: $(grep -c '^CONFIG_PACKAGE_.*=y$' .config)"
-
-      - name: Update feeds
-        working-directory: openwrt
-        run: |
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
+          echo "Missing required packages: $MISSING"
+          [ "$MISSING" -eq 0 ] || { echo "Aborting: required packages missing from .config"; exit 1; }
 
       - name: Inject rootfs overlay and SSH key
         env:
