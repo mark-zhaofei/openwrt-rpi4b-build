@@ -39,6 +39,45 @@ CONFIG_PACKAGE_screen=y
 CONFIG_PACKAGE_coreutils-nohup=y
 CONFIG_PACKAGE_minidlna=y
 
+# ---- Geek/Fun stack: Docker ------------------------------------------
+# NOTE: docker data-root must point to external USB storage (/overlay is tiny).
+CONFIG_PACKAGE_docker=y
+CONFIG_PACKAGE_luci-app-dockerman=y
+
+# ---- Geek/Fun stack: NAS & downloads ---------------------------------
+CONFIG_PACKAGE_samba4=y
+CONFIG_PACKAGE_luci-app-samba4=y
+CONFIG_PACKAGE_aria2=y
+CONFIG_PACKAGE_luci-app-aria2=y
+
+# ---- Geek/Fun stack: DNS & filtering ---------------------------------
+CONFIG_PACKAGE_smartdns=y
+CONFIG_PACKAGE_luci-app-smartdns=y
+CONFIG_PACKAGE_luci-app-adguardhome=y
+CONFIG_PACKAGE_luci-app-banip=y
+
+# ---- Geek/Fun stack: monitoring & traffic ----------------------------
+CONFIG_PACKAGE_netdata=y
+CONFIG_PACKAGE_nlbwmon=y
+CONFIG_PACKAGE_luci-app-nlbwmon=y
+CONFIG_PACKAGE_luci-app-statistics=y
+
+# ---- Geek/Fun stack: self-hosted VPN (compliant) ---------------------
+CONFIG_PACKAGE_wireguard-tools=y
+CONFIG_PACKAGE_luci-proto-wireguard=y
+
+# ---- Geek/Fun stack: kenzok8 community feed --------------------------
+CONFIG_PACKAGE_luci-theme-argon=y
+CONFIG_PACKAGE_luci-app-argon-config=y
+CONFIG_PACKAGE_luci-app-openlist2=y
+CONFIG_PACKAGE_luci-app-fileassistant=y
+CONFIG_PACKAGE_luci-app-eqos=y
+CONFIG_PACKAGE_luci-app-guest-wifi=y
+CONFIG_PACKAGE_luci-app-wechatpush=y
+CONFIG_PACKAGE_luci-app-ddns-go=y
+CONFIG_PACKAGE_luci-app-adguardhome=y
+CONFIG_PACKAGE_luci-app-advanced=y
+
 # ---- LuCI web UI (Chinese) -------------------------------------------
 CONFIG_PACKAGE_luci=y
 # LuCI 24.10: package name uses alias zh-cn, but is HIDDEN and gated by LUCI_LANG_zh_Hans.
