@@ -96,7 +96,7 @@ jobs:
           echo "### Target ###"
           grep -E '^CONFIG_TARGET_(bcm27xx|DEVICE_bcm27xx)' .config
           echo "### Package sanity check ###"
-          for pkg in gdb gdbserver strace tcpdump htop lsof vim bash curl ca-certificates luci luci-i18n-base-zh-cn; do
+          for pkg in dropbear openssh-sftp-server ttyd luci-app-ttyd gdb gdbserver strace tcpdump htop lsof vim bash curl ca-certificates rsync socat screen luci luci-i18n-base-zh-cn; do
             if ! grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
               echo "::warning::Package '$pkg' was not selected (may be unavailable in this branch)"
             fi

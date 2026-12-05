@@ -33,11 +33,17 @@ ip -br addr
 lsusb; lspci 2>/dev/null
 ```
 
-## 3. SSH 登录
+## 3. SSH / Web 终端登录
 
-- 若构建时设置了仓库变量 `SSH_PUBLIC_KEY`：`ssh root@192.168.1.1`
-- 未设置：只能串口登录，或先串口执行 `passwd root` 设置密码后 SSH 密码登录。
-- 传文件：`scp file root@192.168.1.1:/tmp/`（固件已含 `openssh-sftp-server`）。
+板子开机后电脑连 WiFi `OpenWRT-RPi4B`（密码 `12345678`），然后任选：
+
+- **SSH**：`ssh root@192.168.1.1`，端口 22。若设了仓库变量 `SSH_PUBLIC_KEY` 则免密；否则用密码 `openwrt`。登录后立即 `passwd` 改密码。
+- **Web 终端**：浏览器开 `http://192.168.1.1:7681`（ttyd），root / `openwrt`。等效 `adb shell`，但不用装 adb。
+- **LuCI**：`http://192.168.1.1`，root / `openwrt`。
+- **传文件**：`scp file root@192.168.1.1:/tmp/`（含 `openssh-sftp-server`）；大目录增量同步用 `rsync -avz /local/ root@192.168.1.1:/remote/`。
+- **端口转发**：板端 `socat TCP-LISTEN:9000,fork TCP:目标:端口`，PC 端 `ssh -L 9000:127.0.0.1:9000 root@192.168.1.1`，等效 `adb forward`。
+
+> 没有 `adbd`：OpenWRT 官方 `adb` 包只是客户端。SSH + ttyd 已覆盖 adb 的 shell / push / forward 能力。
 
 ## 4. 网络抓包
 

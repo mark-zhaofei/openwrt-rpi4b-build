@@ -1,0 +1,26 @@
+#!/bin/sh
+# First-boot hardening / convenience for the debug firmware.
+# Runs once; safe to re-run.
+
+# 1) Set a known initial root password so SSH/web terminal are usable out of
+#    the box even when no SSH_PUBLIC_KEY was injected. CHANGE THIS after login.
+if [ ! -s /etc/shadow ] || grep -q '^root::' /etc/shadow || grep -q '^root:!:' /etc/shadow; then
+	echo 'root:openwrt' | chpasswd >/dev/null 2>&1
+fi
+
+# 2) Make sure dropbear's authorized_keys location matches the CI-injected key.
+#    CI writes /root/.ssh/authorized_keys; dropbear reads /etc/dropbear/.
+mkdir -p /etc/dropbear
+chmod 700 /etc/dropbear
+if [ -f /root/.ssh/authorized_keys ]; then
+	cp /root/.ssh/authorized_keys /etc/dropbear/authorized_keys
+	chmod 600 /etc/dropbear/authorized_keys
+fi
+
+# 3) Enable SSH + web terminal services.
+/etc/init.d/dropbear enable >/dev/null 2>&1
+/etc/init.d/dropbear restart  >/dev/null 2>&1
+/etc/init.d/ttyd enable >/dev/null 2>&1
+/etc/init.d/ttyd restart  >/dev/null 2>&1
+
+exit 0

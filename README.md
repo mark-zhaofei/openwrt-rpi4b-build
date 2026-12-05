@@ -13,7 +13,25 @@
 | 内核 | 6.6 |
 | 串口 | `serial0,115200`（ cmdline 默认带 `console=tty1 console=serial0,115200`） |
 | LAN | `192.168.1.1/24`，桥接 `eth0` |
+| WiFi AP | SSID `OpenWRT-RPi4B` / 密码 `12345678`（首次启动自动生成，桥入 LAN） |
 | 镜像 | `*-sdcard.img.gz`（完整 SD 卡）、`*-sysupgrade.img.gz`（升级） |
+
+## 远程调试访问方式（开箱即用）
+
+板子开机后电脑连 WiFi `OpenWRT-RPi4B`，然后：
+
+| 用途 | 地址 | 端口 | 说明 |
+| --- | --- | --- | --- |
+| SSH shell | `ssh root@192.168.1.1` | 22 | 公钥免密，或密码 `openwrt` |
+| Web 终端 | `http://192.168.1.1:7681` | 7681 | ttyd，浏览器里敲命令，等效 adb shell |
+| LuCI 管理 | `http://192.168.1.1` | 80 | Web 配置界面，root / `openwrt` |
+| 传文件 | `scp file root@192.168.1.1:/tmp/` | 22 | 或 rsync 增量同步 |
+| gdb 远程调试 | `gdbserver 0.0.0.0:1234` | 1234 | 配合交叉 gdb 使用 |
+| 救砖串口 | GPIO14/15，115200 8N1 | — | 最后手段 |
+
+> **关于"无线 ADB"**：OpenWRT 官方 24.10 的 `adb` 包是**客户端**（用来连 Android 设备），没有 `adbd` 服务端，所以电脑无法 adb 连进板子。上面的 **SSH + ttyd Web 终端** 完整覆盖了 adb shell / push / forward 的能力，且是标准 Linux 工具链，更稳定。
+
+**首次登录后务必执行 `passwd` 修改密码**，并建议设置 `SSH_PUBLIC_KEY` 仓库变量启用公钥登录。面板默认 root 密码 `openwrt` 仅用于首次接入。
 
 ## 目录结构
 
@@ -24,13 +42,18 @@
 ├── files/                        # 覆盖到 rootfs 的自定义文件
 │   └── etc/
 │       ├── banner
-│       └── config/{network,system}
+│       ├── config/{network,system,dropbear,ttyd}
+│       └── uci-defaults/
+│           ├── 98-debug-access   # 设初始密码、注入公钥、启动 SSH/ttyd
+│           └── 99-wifi-ap        # 首次启动生成 WiFi AP
 ├── scripts/
 │   ├── setup.sh                  # Ubuntu/Debian 安装构建依赖
 │   ├── build.sh                  # 本地一键构建（与 CI 步骤一致）
 │   └── flash.sh                  # 安全烧录到 SD 卡（需显式 YES 确认）
 ├── Dockerfile                    # 可复现的本地构建容器
-└── docs/DEBUG.md                 # 串口 / SSH / gdb / tcpdump 调试手册
+└── docs/
+    ├── DEBUG.md                  # 串口 / SSH / gdb / tcpdump 调试手册
+    └── CONNECT.md                # WiFi + 串口连接快速上手
 ```
 
 ## 在 GitHub 上构建
@@ -49,13 +72,13 @@
 
 ### 配置 SSH 公钥登录（推荐）
 
-固件默认 **root 无密码**，只能通过串口登录。要启用 SSH：
+固件默认 root 密码是 `openwrt`（首次登录后请立刻 `passwd` 修改）。要启用免密公钥登录：
 
 1. 仓库 **Settings → Secrets and variables → Actions → Variables → New repository variable**
 2. 名称：`SSH_PUBLIC_KEY`，值：你的公钥全文（`ssh-ed25519 AAAA...` 一行）
-3. 重新触发构建。工作流会把公钥写入 `files/root/.ssh/authorized_keys`。
+3. 重新触发构建。工作流把公钥写入 `files/root/.ssh/authorized_keys`，首次启动脚本再复制到 dropbear 的读取路径。
 
-未设置时工作流会给出 warning，串口仍然可用。
+未设置公钥时仍可用密码 `openwrt` 登录，不会把板子锁在外面。
 
 ## 本地构建
 
@@ -83,11 +106,16 @@ docker run --rm -v "$PWD/openwrt:/build/openwrt" openwrt-rpi4b
 
 Windows 下可用 [Raspberry Pi Imager](https://www.raspberrypi.com/software/) 或 balenaEtcher 选择自定义镜像写入。
 
-## 首次启动
+## 首次启动（电脑没有网口也能用）
 
-- 串口线接 GPIO 14/15（TX/RX），115200 8N1；上电后敲回车进入 shell。
-- 或网线接 RPi4 的 RJ45，PC 设 `192.168.1.x/24`，浏览器打开 `http://192.168.1.1`（LuCI，用户名 root）。
-- 若已注入公钥，可直接 `ssh root@192.168.1.1`。
+1. 板子插电开机，等约 1 分钟（首次启动要生成 SSH 主机密钥、拉起 WiFi）。
+2. 电脑 WiFi 搜索并连接 `OpenWRT-RPi4B`，密码 `12345678`。
+3. 直接 `ssh root@192.168.1.1`（密码 `openwrt`）或浏览器开：
+   - `http://192.168.1.1`（LuCI）
+   - `http://192.168.1.1:7681`（Web 终端，等效 adb shell）
+4. 登录后第一件事：`passwd` 改密码。
+
+串口线（GPIO14/15，115200 8N1）保留作救砖手段，日常用不上。详见 `docs/CONNECT.md`。
 
 ## 切换版本 / 增减软件包
 
@@ -101,7 +129,8 @@ CONFIG_PACKAGE_<包名>=y
 
 ## 注意事项
 
-- 固件默认 root 无密码且 LuCI 监听 LAN，**仅限隔离的实验网络使用**，不要直接暴露到公网。
+- 固件默认 root 密码 `openwrt`、WiFi 密码 `12345678`，**仅限隔离的实验网络使用**，不要直接暴露到公网；首次登录后立即改密码。
 - `CONFIG_TARGET_DEVICE_bcm27xx_bcm2711_DEVICE_rpi-4=y` 是 24.10 的正确设备符号；老教程里的 `rpi-4b` 是错误的。
-- 24.10 的 `gdb`/`strace` 在 openwrt 核心仓库，`htop`/`vim`/`lsof`/`bash` 在 packages feed，`feeds update -a` 不可省略。
+- 包来源：`gdb`/`strace`/`dropbear` 在 openwrt 核心仓库；`htop`/`vim`/`lsof`/`bash`/`ttyd`/`socat`/`rsync` 在 packages feed；`luci-app-ttyd` 在 luci feed。`feeds update -a` 不可省略。
+- OpenWRT 官方 `adb` 包是客户端、无 `adbd` 服务端，无法电脑 adb 连板；用 SSH + ttyd 替代。
 - 更换大版本（如 25.12）时建议先只改 `openwrt_ref` 跑一次，观察 sanity check 的 warning。

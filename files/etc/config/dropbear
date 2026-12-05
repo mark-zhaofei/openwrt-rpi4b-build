@@ -1,0 +1,13 @@
+# SSH server - primary remote shell (adb-shell equivalent)
+# Public key (injected by CI) is preferred; password auth is a fallback
+# so the board is never inaccessible if SSH_PUBLIC_KEY was not configured.
+# Default password is set by uci-defaults/98-debug-access - CHANGE IT after
+# first login. Use serial console (115200) if both are lost.
+config dropbear main
+	option enable '1'
+	option PasswordAuth 'on'
+	option RootPasswordAuth 'on'
+	option Port '22'
+	option BannerFile '/etc/banner'
+	option LocalPortForward 'on'
+	option RemotePortForward 'on'

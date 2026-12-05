@@ -11,6 +11,17 @@ CONFIG_TARGET_IMAGES_GZIP=y
 # ---- Build system ----------------------------------------------------
 CONFIG_CCACHE=y
 
+# ---- Remote access: SSH + key auth (port 22) --------------------------
+CONFIG_PACKAGE_dropbear=y
+CONFIG_DROPBEAR_CURVE25519=y
+CONFIG_DROPBEAR_ED25519=y
+CONFIG_DROPBEAR_CHACHA20POLY1305=y
+CONFIG_PACKAGE_openssh-sftp-server=y
+
+# ---- Web terminal (adb-shell equivalent, port 7681) -------------------
+CONFIG_PACKAGE_ttyd=y
+CONFIG_PACKAGE_luci-app-ttyd=y
+
 # ---- Debug and research toolchain ------------------------------------
 CONFIG_PACKAGE_gdb=y
 CONFIG_PACKAGE_gdbserver=y
@@ -22,7 +33,9 @@ CONFIG_PACKAGE_vim=y
 CONFIG_PACKAGE_bash=y
 CONFIG_PACKAGE_curl=y
 CONFIG_PACKAGE_ca-certificates=y
-CONFIG_PACKAGE_openssh-sftp-server=y
+CONFIG_PACKAGE_rsync=y
+CONFIG_PACKAGE_socat=y
+CONFIG_PACKAGE_screen=y
 
 # ---- LuCI web UI (Chinese) -------------------------------------------
 CONFIG_PACKAGE_luci=y
