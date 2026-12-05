@@ -1,0 +1,12 @@
+#!/bin/sh
+# Refresh GitHub520 hosts (DNS correction) and restart dnsmasq if changed.
+# Runs daily from /etc/crontabs/root. See docs/GITHUB.md.
+
+URL="https://raw.hellogithub.com/hosts"
+F="/etc/github.hosts"
+curl -fsSL --max-time 20 "$URL" -o "$F.tmp" 2>/dev/null || exit 1
+if [ -s "$F.tmp" ]; then
+	mv "$F.tmp" "$F"
+	/etc/init.d/dnsmasq restart 2>/dev/null
+	logger -t github-hosts "hosts refreshed"
+fi

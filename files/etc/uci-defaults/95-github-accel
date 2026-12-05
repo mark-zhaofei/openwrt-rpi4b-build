@@ -1,0 +1,26 @@
+#!/bin/sh
+# GitHub access acceleration (see docs/GITHUB.md):
+# 1. Mount GitHub520 hosts file for DNS correction (helps api.github.com etc.
+#    whenever the underlying IP is not filtered).
+# 2. Daily refresh of that hosts file via cron.
+# 3. git: globally rewrite github.com URLs through the gitclone.com mirror
+#    (installed separately: opkg install git git-http).
+
+touch /etc/github.hosts
+if ! (uci -q get dhcp.@dnsmasq[0].addnhosts | grep -q github.hosts); then
+	uci -q add_list dhcp.@dnsmasq[0].addnhosts='/etc/github.hosts'
+	uci -q commit dhcp
+fi
+
+# daily refresh at 04:30
+grep -q github-hosts-update /etc/crontabs/root 2>/dev/null || {
+	echo "04:30 * * * * /usr/sbin/github-hosts-update" >> /etc/crontabs/root
+	/etc/init.d/cron restart 2>/dev/null || true
+}
+
+# git clone/fetch/pull automatically via mirror (only if git is installed)
+if command -v git >/dev/null 2>&1; then
+	git config --global url."https://gitclone.com/github.com/".insteadOf "https://github.com/"
+fi
+
+exit 0
