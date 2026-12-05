@@ -1,0 +1,12 @@
+config system
+	option hostname 'OpenWRT-RPi4B'
+	option timezone 'CST-8'
+	option zonename 'Asia/Shanghai'
+	option log_size '128'
+	option conloglevel '7'
+
+config timeserver 'ntp'
+	option enabled '1'
+	option enable_server '0'
+	list server 'ntp.aliyun.com'
+	list server 'time.cloudflare.com'

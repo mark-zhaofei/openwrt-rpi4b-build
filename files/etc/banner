@@ -1,0 +1,13 @@
+  ___                   ___  __  __
+ / _ \ _ __   ___ _ __ / _ \|  \/  |
+| | | | '_ \ / _ \ '_ \ | | | |\/| |
+| |_| | |_) |  __/ | | | |_| | |  |
+ \___/| .__/ \___|_| |_|\___/|_|  |_|
+      |_|   Raspberry Pi 4B / debug build
+
+  Serial : ttyS0  115200 8N1
+  LAN    : 192.168.1.1  (eth0)
+  SSH    : key auth via SSH_PUBLIC_KEY repo variable
+  Web    : http://192.168.1.1  (LuCI, root + injected key)
+
+  Repo   : mark-zhaofei/openwrt-rpi4b-build

@@ -1,0 +1,17 @@
+# OpenWRT source tree (fetched by CI / build.sh)
+/openwrt/
+.ccache/
+
+# Build outputs
+artifacts/
+*.img
+*.img.gz
+*.bin
+*.buildinfo
+profiles.json
+
+# Local logs and editor noise
+*.log
+.DS_Store
+.idea/
+.vscode/

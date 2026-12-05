@@ -1,0 +1,175 @@
+name: Build OpenWRT · Raspberry Pi 4B
+
+on:
+  workflow_dispatch:
+    inputs:
+      openwrt_ref:
+        description: 'OpenWRT tag / branch'
+        required: true
+        type: string
+        default: 'v24.10.8'
+      extra_packages:
+        description: '额外软件包（空格分隔，可选）'
+        required: false
+        type: string
+        default: ''
+      create_release:
+        description: '构建成功后创建 GitHub Release'
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches: [main, master]
+    paths:
+      - 'config/**'
+      - 'files/**'
+      - '.github/workflows/build.yml'
+
+concurrency:
+  group: openwrt-rpi4b-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OPENWRT_REPO: openwrt/openwrt
+  TARGET: bcm27xx
+  SUBTARGET: bcm2711
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+        with:
+          path: build-repo
+
+      - name: Checkout OpenWRT
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.OPENWRT_REPO }}
+          ref: ${{ inputs.openwrt_ref || 'v24.10.8' }}
+          path: openwrt
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3 python3-setuptools \
+            rsync swig unzip zlib1g-dev file wget ccache libelf-dev
+
+      - name: Cache toolchain
+        uses: actions/cache@v4
+        with:
+          path: openwrt/staging_dir
+          key: owrt-toolchain-${{ runner.os }}-${{ inputs.openwrt_ref || 'v24.10.8' }}
+
+      - name: Cache downloads and ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            openwrt/dl
+            .ccache
+          key: owrt-dl-${{ inputs.openwrt_ref || 'v24.10.8' }}-${{ hashFiles('build-repo/config/diffconfig') }}
+          restore-keys: |
+            owrt-dl-${{ inputs.openwrt_ref || 'v24.10.8' }}-
+
+      - name: Generate .config
+        working-directory: openwrt
+        env:
+          EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+        run: |
+          cp ../build-repo/config/diffconfig .config
+          if [ -n "$EXTRA_PACKAGES" ]; then
+            echo "# Extra packages from workflow_dispatch" >> .config
+            for pkg in $EXTRA_PACKAGES; do
+              echo "CONFIG_PACKAGE_${pkg}=y" >> .config
+            done
+          fi
+          make defconfig
+          echo "### Target ###"
+          grep -E '^CONFIG_TARGET_(bcm27xx|DEVICE_bcm27xx)' .config
+          echo "### Package sanity check ###"
+          for pkg in gdb gdbserver strace tcpdump htop lsof vim bash curl ca-certificates luci luci-i18n-base-zh-cn; do
+            if ! grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
+              echo "::warning::Package '$pkg' was not selected (may be unavailable in this branch)"
+            fi
+          done
+          echo "Selected packages: $(grep -c '^CONFIG_PACKAGE_.*=y$' .config)"
+
+      - name: Update feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Inject rootfs overlay and SSH key
+        env:
+          SSH_PUBLIC_KEY: ${{ vars.SSH_PUBLIC_KEY }}
+        run: |
+          mkdir -p openwrt/files
+          cp -a build-repo/files/. openwrt/files/
+          if [ -n "$SSH_PUBLIC_KEY" ]; then
+            install -d -m 700 openwrt/files/root/.ssh
+            printf '%s\n' "$SSH_PUBLIC_KEY" > openwrt/files/root/.ssh/authorized_keys
+            chmod 600 openwrt/files/root/.ssh/authorized_keys
+            echo "SSH public key injected into rootfs"
+          else
+            echo "::warning::Repo variable SSH_PUBLIC_KEY is not set. SSH key login will not work; use serial console (115200) instead."
+          fi
+
+      - name: Build firmware
+        working-directory: openwrt
+        run: |
+          make -j"$(nproc)" download
+          make -j"$(nproc)"
+
+      - name: Collect artifacts
+        id: fw
+        run: |
+          OUT="openwrt/bin/targets/${TARGET}/${SUBTARGET}"
+          mkdir -p artifacts
+          cp "$OUT"/*.img.gz artifacts/ 2>/dev/null || true
+          cp "$OUT"/*.bin artifacts/ 2>/dev/null || true
+          cp "$OUT"/*.buildinfo artifacts/ 2>/dev/null || true
+          cp "$OUT"/profiles.json artifacts/ 2>/dev/null || true
+          cp openwrt/.config artifacts/config.full
+          (cd artifacts && sha256sum * > sha256sums.txt)
+          echo "### Artifacts ###"
+          ls -lh artifacts/
+          echo "count=$(find artifacts -maxdepth 1 -type f | wc -l)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-rpi4b-${{ inputs.openwrt_ref || 'v24.10.8' }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create GitHub Release
+        if: ${{ inputs.create_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fw-${{ inputs.openwrt_ref || 'v24.10.8' }}-${{ github.run_number }}
+          name: OpenWRT ${{ inputs.openwrt_ref || 'v24.10.8' }} - RPi 4B
+          files: artifacts/*
+          generate_release_notes: false
+
+      - name: Job summary
+        run: |
+          echo "## OpenWRT RPi 4B build complete" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Ref: \`${{ inputs.openwrt_ref || 'v24.10.8' }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Target: \`${TARGET}/${SUBTARGET}\` (profile: rpi-4)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Artifact files: ${{ steps.fw.outputs.count }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
+          ls -lh artifacts/ >> "$GITHUB_STEP_SUMMARY"
+          echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
