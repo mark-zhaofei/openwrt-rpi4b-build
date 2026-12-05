@@ -109,7 +109,7 @@ jobs:
           grep -E '^CONFIG_TARGET_(bcm27xx|DEVICE_bcm27xx)' .config
           echo "### Package sanity check ###"
           MISSING=0
-          for pkg in dropbear openssh-sftp-server ttyd luci-app-ttyd gdb gdbserver strace tcpdump htop lsof vim bash curl ca-certificates rsync socat screen luci luci-i18n-base-zh-cn; do
+          for pkg in dropbear openssh-sftp-server ttyd luci-app-ttyd gdb gdbserver strace tcpdump htop lsof vim bash curl ca-certificates rsync socat screen luci luci-i18n-base-zh_Hans; do
             if ! grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
               echo "::error::Package '$pkg' was NOT selected - build will miss it"
               MISSING=$((MISSING+1))
