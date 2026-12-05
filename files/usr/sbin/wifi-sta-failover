@@ -17,17 +17,19 @@
 
 CONF=/etc/wifi-sta.conf
 STA_SECTION=wifista
-SCAN_INTERVAL=60
+SCAN_INTERVAL=30
 STA_IF=""
 
 log() { logger -t wifi-sta-failover "$*"; }
 
-# Find the STA interface name created by netifd (usually sta0 / wlan-sta0).
+# Find the STA interface name created by netifd (usually phy0-sta0).
+# This MUST be re-evaluated on every loop: during early boot netifd may
+# briefly create wlan0, then replace it with phy0-sta0. Caching the first
+# name caused the daemon to scan a non-existent interface forever.
 find_sta_iface() {
 	local dev
 	for dev in $(iw dev 2>/dev/null | awk '/^[[:space:]]*Interface[[:space:]]/{print $2}'); do
 		iw dev "$dev" station dump >/dev/null 2>&1 || continue
-		# STA vifs have type "managed" and are not the AP (AP has "type AP" in iwinfo)
 		case "$(iw dev "$dev" info 2>/dev/null | awk '/type/{print $2}')" in
 			managed) echo "$dev"; return 0 ;;
 		esac
@@ -57,7 +59,8 @@ apply_ssid() {
 [ -r "$CONF" ] || { log "config $CONF missing, exiting"; exit 0; }
 
 while true; do
-	[ -n "$STA_IF" ] || STA_IF="$(find_sta_iface)"
+	# Re-detect every iteration; never cache a stale interface name.
+	STA_IF="$(find_sta_iface)"
 
 	if [ -z "$STA_IF" ]; then
 		log "STA interface not found yet, retrying in 10s"

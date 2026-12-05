@@ -38,31 +38,49 @@ OpenWRT 24.10 的 `target/linux/bcm27xx/image/cmdline.txt` 默认含 `console=se
 
 ## 二、WiFi（主力通道）
 
-固件内置 `files/etc/uci-defaults/99-wifi-apsta`，首次启动把板载 CYW43455 配成 **AP + STA 并发**：
+固件内置 `files/etc/uci-defaults/99-wifi-apsta`，首次启动把板载 CYW43455 配成
+**STA-only**（WiFi 客户端）。AP 为可选模式，默认关闭——单射频 CYW43455 无法
+稳定并发 AP+STA，完整实验结论见 `docs/WIFI.md`。
 
-| 角色 | SSID | 密码 | 网络 |
-| --- | --- | --- | --- |
-| AP | `OpenWRT-RPi4B` | `12345678` | 桥入 LAN，板子 `192.168.1.1` |
-| STA | `mark-test` | `87654321` | `wwan` 接口，DHCP，NAT 共享给 LAN |
+| 模式 | 状态 | 说明 |
+| --- | --- | --- |
+| STA（默认启用） | ✅ | 加入 `/etc/wifi-sta.conf` 候选热点，`wwan` 接口 DHCP，双频自适应（优先 5 GHz） |
+| AP（默认禁用） | ⚠️ 可选 | SSID `OpenWRT-RPi4B` / `12345678`，启用前必须先禁用 STA |
 
-> **单射频约束**：CYW43455 只有一个射频，AP 与 STA 必须同信道。STA 连上 `mark-test` 后，AP 会自动切到该热点所在信道——这是硬件限制，不是故障。
->
-> **注意**：AP 初始信道必须固定为 `1`，不能设为 `auto`。brcmfmac 不支持 hostapd 的 ACS 自动选信道，会报 `ACS: Unable to collect survey data` 并导致热点起不来。
+> **注意**：AP 信道固定为 `1`，不能设 `auto`（brcmfmac 不支持 ACS）。STA 不受
+> `band='2g'` 约束（该选项只管 AP），双频路由器下 STA 会自动挂 5 GHz——实测
+> 这是最稳的模式。
 
-电脑连上 `OpenWRT-RPi4B` 后：
+**STA 模式下找板子 IP**：路由器客户端列表（MAC 前缀 `DC:A6:32`），或同网段电脑上：
 
 ```bash
-ssh root@192.168.1.1                       # shell（公钥免密，或密码 openwrt）
-scp openwrt-*-sysupgrade.img.gz root@192.168.1.1:/tmp/   # 传升级包
+arp -a | grep -i DC-A6-32
 ```
 
-浏览器打开 `http://192.168.1.1`（LuCI）或 `http://192.168.1.1:7681`（Web 终端）。
+拿到 IP 后：
 
-STA 上行连通后，板子和连 AP 的电脑都能通过 PC 热点上网。验证：
+```bash
+ssh root@<板子IP>                          # shell（公钥免密，或密码 openwrt）
+scp openwrt-*-sysupgrade.img.gz root@<板子IP>:/tmp/   # 传升级包
+```
+
+浏览器打开 `http://<板子IP>`（LuCI）或 `http://<板子IP>:7681`（Web 终端）。
+
+STA 上行连通后板子即可上网。验证：
 
 ```sh
 ifstatus wwan                          # "up" 且拿到 IP 即成功
-logread -f | grep wifi-sta-failover    # 看热选切换日志
+iw dev phy0-sta0 link                  # 当前关联的热点/频段/信号
+logread -f | grep wifi-sta-failover    # 看热点切换日志
+```
+
+需要临时切换到 AP-only 模式（板子发热点，电脑连 `OpenWRT-RPi4B` 后走
+`192.168.1.1`）：
+
+```sh
+uci set wireless.wifista.disabled='1'
+uci set wireless.default_radio0.disabled='0'
+uci commit wireless && wifi reload
 ```
 
 **多热点自动切换**：STA 配了多个候选热点，按优先级自动挑可见的那个连接（当前热点还在就不切，避免抖动）：

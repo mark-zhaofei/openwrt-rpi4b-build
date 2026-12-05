@@ -1,22 +1,40 @@
 #!/bin/sh
 # Add the STA uplink (wwan) to the WAN firewall zone so that LAN/AP clients
 # are NAT'd out through the upstream WiFi (e.g. the PC hotspot).
+# Also open the debug ports (SSH/LuCI/ttyd/gdbserver) from the upstream
+# network - the wan zone default input policy is REJECT, which would make
+# the board unreachable for debugging over WiFi in STA-only mode.
 # Appends to the existing default firewall config without replacing it.
+# Every step is idempotent: safe to re-run after sysupgrade.
 
-# Idempotent: only add if not already present.
-if uci -q get firewall.@zone[1].network | grep -qx 'wwan'; then
-	exit 0
+# 1) Put wwan into the wan zone.
+if ! uci -q get firewall.@zone[1].network | grep -qx 'wwan'; then
+	uci -q add_list firewall.@zone[1].network='wwan' 2>/dev/null || {
+		# Fallback: find the zone named 'wan' by value if index differs.
+		z=$(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'.*/\1/p" | head -1)
+		[ -n "$z" ] && uci -q add_list "firewall.$z.network='wwan'"
+	}
+	uci -q commit firewall
 fi
 
-# Default firewall has: @zone[0]=lan, @zone[1]=wan.
-uci -q add_list firewall.@zone[1].network='wwan' 2>/dev/null || {
-	# Fallback: find the zone named 'wan' by value if index differs.
-	z=$(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'.*/\1/p" | head -1)
-	[ -n "$z" ] && uci -q add_list "firewall.$z.network='wwan'"
+# 2) Open the debug ports from wan (wifi uplink). Idempotent by rule name.
+add_dbg_rule() {
+	if ! uci -q show firewall | grep -q "name='$1'"; then
+		uci -q add firewall rule
+		uci -q set firewall.@rule[-1].name="$1"
+		uci -q set firewall.@rule[-1].src='wan'
+		uci -q set firewall.@rule[-1].proto='tcp'
+		uci -q set firewall.@rule[-1].dest_port="$2"
+		uci -q set firewall.@rule[-1].target='ACCEPT'
+		uci -q commit firewall
+	fi
 }
-uci -q commit firewall
+add_dbg_rule 'Allow-SSH-Wifi'     22
+add_dbg_rule 'Allow-LuCI-Wifi'    80
+add_dbg_rule 'Allow-WebTerm-Wifi' 7681
+add_dbg_rule 'Allow-Gdb-Wifi'     1234
 
-# Make sure LAN -> WAN forwarding exists (default config already has it,
+# 3) Make sure LAN -> WAN forwarding exists (default config already has it,
 # but add defensively so an edited config does not silently block it).
 if ! uci -q show firewall | grep -q "config forwarding"; then
 	uci -q add firewall forwarding

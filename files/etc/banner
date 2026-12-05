@@ -2,19 +2,27 @@
  / _ \ _ __   ___ _ __ / _ \|  \/  |
 | | | | '_ \ / _ \'_ \| | | | |\/| |
 | |_| | |_) |  __/ | | | |_| | |  |
- \___/| .__/ \___|_| |_|\___/|_|  |_|
+ \___/| .__/ \___/|_| |_|\___/|_|  |_|
       |_|   Raspberry Pi 4B / debug build
 
-  WiFi AP: SSID OpenWRT-RPi4B / key 12345678  (192.168.1.0/24, same as LAN)
-  WiFi STA: auto-failover list in /etc/wifi-sta.conf
+  WiFi STA: joins upstream WiFi from /etc/wifi-sta.conf (auto failover)
             1) mark-test / 87654321    2) Xiaomi_hn1001 / hnzf1007.
-            NOTE: single radio - AP channel follows STA's channel!
+            Board gets a DHCP IP on the upstream network.
+  WiFi AP:  OPTIONAL - disabled by default. CYW43455 cannot run AP+STA
+            concurrently (see docs/WIFI.md). To enable AP-only mode:
+              uci set wireless.wifista.disabled='1'
+              uci set wireless.default_radio0.disabled='0'
+              uci commit wireless && wifi reload
   LAN    : 192.168.1.1  (eth0, DHCP server on)
-  SSH    : ssh root@192.168.1.1   port 22  (key or password "openwrt")
-  Web CLI: http://192.168.1.1:7681  (ttyd, adb-shell equivalent)
-  LuCI   : http://192.168.1.1  (root / openwrt)
+  SSH    : ssh root@<board-ip>   port 22  (key or password "openwrt")
+  Web CLI: http://<board-ip>:7681  (ttyd, adb-shell equivalent)
+  LuCI   : http://<board-ip>
   Gdb    : gdbserver 0.0.0.0:1234
   Serial : GPIO14/15 (ttyS0) 115200 8N1  [rescue]
+
+  Find board IP: router client list, or from a PC on the same WiFi:
+                 arp -a | findstr DC-A6-32   (Windows)
+                 arp -a | grep -i DC-A6-32   (Linux/macOS)
 
   CHANGE THE ROOT PASSWORD AFTER FIRST LOGIN!
   Repo   : mark-zhaofei/openwrt-rpi4b-build

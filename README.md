@@ -13,23 +13,25 @@
 | 内核 | 6.6 |
 | 串口 | `serial0,115200`（ cmdline 默认带 `console=tty1 console=serial0,115200`） |
 | LAN | `192.168.1.1/24`，桥接 `eth0` |
-| WiFi 模式 | **AP + STA 并发**（单射频，AP 信道跟随 STA） |
-| WiFi AP | SSID `OpenWRT-RPi4B` / 密码 `12345678`，桥入 LAN（192.168.1.0/24） |
-| WiFi STA | 自动连接上级热点（wwan，DHCP，NAT 共享给 LAN），**多热点按优先级自动切换** |
+| WiFi 模式 | **STA-only（默认，稳定）**。AP 为可选模式，默认关闭——CYW43455 无法稳定并发 AP+STA，详见 `docs/WIFI.md` |
+| WiFi AP（可选） | SSID `OpenWRT-RPi4B` / 密码 `12345678`，桥入 LAN（192.168.1.0/24），启用前必须先禁用 STA |
+| WiFi STA（默认） | 自动连接上级热点（wwan，DHCP），**双频自适应（优先 5 GHz）**，多热点按优先级自动切换 |
 | STA 候选 | `mark-test`/`87654321`（优先）、`Xiaomi_hn1001`/`hnzf1007.`（备用） |
 | 镜像 | `*-sdcard.img.gz`（完整 SD 卡）、`*-sysupgrade.img.gz`（升级） |
 
 ## 远程调试访问方式（开箱即用）
 
-板子开机后电脑连 WiFi `OpenWRT-RPi4B`，然后：
+板子开机后作为 WiFi 客户端加入 `/etc/wifi-sta.conf` 中优先级最高且可见的热点，
+在路由器客户端列表里查看板子 IP（MAC 前缀 `DC:A6:32`），然后：
 
 | 用途 | 地址 | 端口 | 说明 |
 | --- | --- | --- | --- |
-| SSH shell | `ssh root@192.168.1.1` | 22 | 公钥免密，或密码 `openwrt` |
-| Web 终端 | `http://192.168.1.1:7681` | 7681 | ttyd，浏览器里敲命令，等效 adb shell |
-| LuCI 管理 | `http://192.168.1.1` | 80 | Web 配置界面，root / `openwrt` |
-| 传文件 | `scp file root@192.168.1.1:/tmp/` | 22 | 或 rsync 增量同步 |
+| SSH shell | `ssh root@<板子IP>` | 22 | 公钥免密，或密码 `openwrt` |
+| Web 终端 | `http://<板子IP>:7681` | 7681 | ttyd，浏览器里敲命令，等效 adb shell |
+| LuCI 管理 | `http://<板子IP>` | 80 | Web 配置界面，root / `openwrt` |
+| 传文件 | `scp file root@<板子IP>:/tmp/` | 22 | 或 rsync 增量同步 |
 | gdb 远程调试 | `gdbserver 0.0.0.0:1234` | 1234 | 配合交叉 gdb 使用 |
+| 带外管理 | 网线插 eth0 → `ssh root@192.168.1.1` | — | DHCP 服务器在此网段 |
 | 救砖串口 | GPIO14/15，115200 8N1 | — | 最后手段 |
 
 > **关于"无线 ADB"**：OpenWRT 官方 24.10 的 `adb` 包是**客户端**（用来连 Android 设备），没有 `adbd` 服务端，所以电脑无法 adb 连进板子。上面的 **SSH + ttyd Web 终端** 完整覆盖了 adb shell / push / forward 的能力，且是标准 Linux 工具链，更稳定。
@@ -51,13 +53,14 @@
 │       └── uci-defaults/
 │           ├── 97-firewall-wwan       # 把 STA 的 wwan 加入 WAN zone（NAT 共享）
 │           ├── 98-debug-access        # 设初始密码、注入公钥、启动服务
-│           └── 99-wifi-apsta          # 首次启动生成 WiFi AP + STA
+│           └── 99-wifi-apsta          # 首次启动生成 WiFi 配置（STA 启用，AP 预留但禁用）
 ├── scripts/
 │   ├── setup.sh                  # Ubuntu/Debian 安装构建依赖
 │   ├── build.sh                  # 本地一键构建（与 CI 步骤一致）
 │   └── flash.sh                  # 安全烧录到 SD 卡（需显式 YES 确认）
 ├── Dockerfile                    # 可复现的本地构建容器
 └── docs/
+    ├── WIFI.md                   # ⚠️ 板载 WiFi 踩坑手册（AP/STA 模式矩阵，升级前必读）
     ├── DEBUG.md                  # 串口 / SSH / gdb / tcpdump 调试手册
     └── CONNECT.md                # WiFi + 串口连接快速上手
 ```
@@ -123,18 +126,31 @@ Windows 下可用 [Raspberry Pi Imager](https://www.raspberrypi.com/software/) �
 
 串口线（GPIO14/15，115200 8N1）保留作救砖手段，日常用不上。详见 `docs/CONNECT.md`。
 
-## WiFi AP + STA 说明
+## WiFi 模式说明（重要）
 
-板载 CYW43455 是**单射频**，brcmfmac 支持 AP+STA 并发，但两者必须共用同一信道：
+**默认 STA-only**：板子开机后作为 WiFi 客户端加入候选列表中优先级最高且可见的热点，
+双频自适应（双频路由器下实测 5 GHz 最稳定，150 秒观察 0 断连）。
 
-- 开机时 AP `OpenWRT-RPi4B` 先起来，固定使用 **2.4 GHz 信道 1**。
-- **不能设 `channel=auto`**：brcmfmac/CYW43455 不支持 hostapd ACS 所需的 survey 数据采集，会导致 `ACS: Unable to collect survey data`、热点启动失败。
-- STA 连上 `mark-test` 后，radio 信道被上级热点锁定，AP 会**自动切到同一信道**；这是单射频硬件限制，属正常现象。
-- STA 拿到 IP 后位于 `wwan` 接口，通过 NAT 共享给 LAN/AP 侧设备；板子和连 AP 的电脑都能借 PC 热点上网。
+**AP 是可选模式且默认关闭**。板载 CYW43455 单射频在 Linux brcmfmac 上**无法稳定
+并发 AP+STA**（固件 7.45.241/7.45.250/7.45.286 三版本实测全部失败），完整实验
+矩阵、日志特征和替代方案见 **`docs/WIFI.md`**。
+
+- 需要"板子自己发热点"时，先禁用 STA 再启用 AP（二选一）：
+  ```sh
+  uci set wireless.wifista.disabled='1'
+  uci set wireless.default_radio0.disabled='0'
+  uci commit wireless && wifi reload
+  ```
+- AP 信道固定为 `1`，**永远不要用 `channel=auto`**（brcmfmac 不支持 hostapd ACS，
+  热点会起不来）。
+- 若确实需要同时"连上游 + 发热点"，加一个 **USB WiFi 网卡**（STA 走 USB，
+  AP 用板载）。
 
 ### 多热点自动切换（STA failover）
 
-OpenWRT 的 UCI 一个 STA 接口只能配一个 SSID，单射频 brcmfmac 也不支持多个并发 STA。所以固件里跑了一个守护进程 `wifi-sta-failover`：它每 60 秒扫描一次，从候选列表里挑**优先级最高且当前可见**的热点自动连接；当前热点还在范围内就不切（避免抖动），消失了才切到下一个。
+OpenWRT 的 UCI 一个 STA 接口只能配一个 SSID，所以固件里跑了一个守护进程
+`wifi-sta-failover`：它每 30 秒扫描一次，从候选列表里挑**优先级最高且当前可见**
+的热点自动连接；当前热点还在范围内就不切（避免抖动），消失了才切到下一个。
 
 候选列表在板子的 `/etc/wifi-sta.conf`，格式 `优先级|SSID|密码`（数字越小越优先）：
 

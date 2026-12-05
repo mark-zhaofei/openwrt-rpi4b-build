@@ -1,17 +1,27 @@
 #!/bin/sh
-# Configure the on-board CYW43455 (brcmfmac) as simultaneous AP + STA.
-#   AP  : SSID "OpenWRT-RPi4B" / key "12345678", bridged into LAN (192.168.1.1)
-#   STA : joins an upstream WiFi (default: mark-test / 87654321) on wwan,
-#         DHCP client, NAT'd to LAN so AP clients can reach the upstream net.
+# Configure the on-board CYW43455 as STA-ONLY (upstream WiFi client).
 #
-# NOTE: CYW43455 is a SINGLE radio. brcmfmac supports concurrent AP+STA but
-# both must share one channel. When the STA associates, the AP automatically
-# follows the upstream AP's channel. This is a hardware limitation, not a bug.
+#   STA : joins an upstream WiFi; candidate list lives in
+#         /etc/wifi-sta.conf and is driven by /usr/sbin/wifi-sta-failover
+#         (priority|ssid|password, best visible candidate wins).
+#         DHCP client on 'wwan', NAT'd to LAN so LAN devices share the uplink.
+#   AP  : OPTIONAL, DISABLED BY DEFAULT. The brcmfmac driver + CYW43455
+#         firmware cannot run AP+STA concurrently on one radio - every
+#         combination we tested ends in a disconnect loop or auth timeouts.
+#         Full investigation: docs/WIFI.md.
+#         To switch to AP-only mode:
+#             uci set wireless.wifista.disabled='1'
+#             uci set wireless.default_radio0.disabled='0'
+#             uci commit wireless && wifi reload
 #
-# Multiple upstream hotspots are handled by /usr/sbin/wifi-sta-failover,
-# which picks the best available candidate from /etc/wifi-sta.conf.
-# The values below are just the INITIAL sta config (first list entry); the
-# daemon switches ssid/key at runtime. To change candidates, edit that file.
+# Do NOT set wireless.radio0.band='2g' expecting STA to follow it: 'band'
+# only constrains the AP side. The STA scans all bands; on dual-band
+# upstream APs it will usually latch onto the 5 GHz BSSID, which is both
+# faster and dramatically more stable than 2.4 GHz (verified experiment).
+#
+# NOTE: channel='1' is set for the (optional) AP. NEVER use channel='auto':
+# brcmfmac does not support hostapd ACS survey collection, and hostapd
+# fails with "ACS: Unable to collect survey data".
 
 STA_SSID='mark-test'
 STA_KEY='87654321'
@@ -29,11 +39,7 @@ for s in $(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)\.mode='sta'.*/\
 done
 
 uci -q batch <<EOF
-# ---- radio: fixed initial channel ------------------------------------
-# brcmfmac/CYW43455 does not support hostapd ACS survey collection, so
-# channel='auto' makes hostapd fail with "ACS: Unable to collect survey data".
-# Start on channel 1; when STA associates, the driver still moves the radio
-# to the upstream AP's channel as required by the single-radio hardware.
+# ---- radio: fixed channel for the optional AP -------------------------
 set wireless.radio0.disabled='0'
 set wireless.radio0.country='CN'
 set wireless.radio0.band='2g'
@@ -41,14 +47,15 @@ set wireless.radio0.channel='1'
 set wireless.radio0.htmode='HT20'
 set wireless.radio0.cell_density='0'
 
-# ---- AP interface (default_radio0 from wifi detect) ------------------
+# ---- AP interface: present but DISABLED by default --------------------
 set wireless.default_radio0.network='lan'
 set wireless.default_radio0.mode='ap'
 set wireless.default_radio0.ssid='OpenWRT-RPi4B'
 set wireless.default_radio0.encryption='psk2'
 set wireless.default_radio0.key='12345678'
+set wireless.default_radio0.disabled='1'
 
-# ---- STA interface (joins upstream WiFi) -----------------------------
+# ---- STA interface (the actual uplink) --------------------------------
 # The named section MUST be created explicitly before setting options;
 # otherwise `uci -q set wireless.wifista.device=...` fails silently.
 set wireless.wifista='wifi-iface'
@@ -58,10 +65,11 @@ set wireless.wifista.mode='sta'
 set wireless.wifista.ssid='${STA_SSID}'
 set wireless.wifista.encryption='psk2'
 set wireless.wifista.key='${STA_KEY}'
+set wireless.wifista.disabled='0'
 commit wireless
 EOF
 
-# Bring both interfaces up.
+# Bring the STA up.
 wifi up >/dev/null 2>&1
 
 exit 0
