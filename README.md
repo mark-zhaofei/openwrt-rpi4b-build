@@ -15,7 +15,8 @@
 | LAN | `192.168.1.1/24`，桥接 `eth0` |
 | WiFi 模式 | **AP + STA 并发**（单射频，AP 信道跟随 STA） |
 | WiFi AP | SSID `OpenWRT-RPi4B` / 密码 `12345678`，桥入 LAN（192.168.1.0/24） |
-| WiFi STA | 自动连接上级热点 `mark-test` / `87654321`（wwan，DHCP，NAT 共享给 LAN） |
+| WiFi STA | 自动连接上级热点（wwan，DHCP，NAT 共享给 LAN），**多热点按优先级自动切换** |
+| STA 候选 | `mark-test`/`87654321`（优先）、`Xiaomi_hn1001`/`hnzf1007.`（备用） |
 | 镜像 | `*-sdcard.img.gz`（完整 SD 卡）、`*-sysupgrade.img.gz`（升级） |
 
 ## 远程调试访问方式（开箱即用）
@@ -45,10 +46,12 @@
 │   └── etc/
 │       ├── banner
 │       ├── config/{network,system,dropbear,ttyd}
+│       ├── wifi-sta.conf              # STA 候选热点列表（优先级切换）
+│       ├── init.d/wifi-sta-failover    # 多热点自动切换守护进程
 │       └── uci-defaults/
-│           ├── 97-firewall-wwan  # 把 STA 的 wwan 加入 WAN zone（NAT 共享）
-│           ├── 98-debug-access   # 设初始密码、注入公钥、启动 SSH/ttyd
-│           └── 99-wifi-apsta     # 首次启动生成 WiFi AP + STA
+│           ├── 97-firewall-wwan       # 把 STA 的 wwan 加入 WAN zone（NAT 共享）
+│           ├── 98-debug-access        # 设初始密码、注入公钥、启动服务
+│           └── 99-wifi-apsta          # 首次启动生成 WiFi AP + STA
 ├── scripts/
 │   ├── setup.sh                  # Ubuntu/Debian 安装构建依赖
 │   ├── build.sh                  # 本地一键构建（与 CI 步骤一致）
@@ -129,18 +132,26 @@ Windows 下可用 [Raspberry Pi Imager](https://www.raspberrypi.com/software/) �
 - 所以 AP 的实际信道取决于 PC 热点，不是固定的——这是硬件限制，属正常现象。
 - STA 拿到 IP 后位于 `wwan` 接口，通过 NAT 共享给 LAN/AP 侧设备；板子和连 AP 的电脑都能借 PC 热点上网。
 
-### 修改要连接的上级热点
+### 多热点自动切换（STA failover）
 
-不用重编译。SSH 进板子改 `/etc/config/wireless` 的 `wifista` 段：
+OpenWRT 的 UCI 一个 STA 接口只能配一个 SSID，单射频 brcmfmac 也不支持多个并发 STA。所以固件里跑了一个守护进程 `wifi-sta-failover`：它每 60 秒扫描一次，从候选列表里挑**优先级最高且当前可见**的热点自动连接；当前热点还在范围内就不切（避免抖动），消失了才切到下一个。
 
-```sh
-uci set wireless.wifista.ssid='你的热点名'
-uci set wireless.wifista.key='你的密码'
-uci commit wireless
-wifi reload
+候选列表在板子的 `/etc/wifi-sta.conf`，格式 `优先级|SSID|密码`（数字越小越优先）：
+
+```
+1|mark-test|87654321
+2|Xiaomi_hn1001|hnzf1007.
 ```
 
-要改固件默认值（重编译生效），编辑 `files/etc/uci-defaults/99-wifi-apsta` 顶部的 `STA_SSID` / `STA_KEY`。
+**增删热点不用重编译**，SSH 进板子编辑这个文件即可，30 秒内生效：
+
+```sh
+vi /etc/wifi-sta.conf
+/etc/init.d/wifi-sta-failover restart
+logread -f | grep wifi-sta-failover    # 观察切换日志
+```
+
+要改固件默认值（重编译生效），编辑 `files/etc/wifi-sta.conf`。原理：OpenWRT 24.10 的 `wpa_supplicant_add_network` 每个 sta 只生成一个 network 块、`wpa-cli` 又默认不装，所以用守护进程切换 UCI 配置而非 wpa_supplicant 多 network。
 
 ### 验证 STA 是否连上
 

@@ -59,15 +59,22 @@ scp openwrt-*-sysupgrade.img.gz root@192.168.1.1:/tmp/   # 传升级包
 STA 上行连通后，板子和连 AP 的电脑都能通过 PC 热点上网。验证：
 
 ```sh
-ifstatus wwan        # "up" 且拿到 IP 即成功
+ifstatus wwan                          # "up" 且拿到 IP 即成功
+logread -f | grep wifi-sta-failover    # 看热选切换日志
 ```
 
-改上级热点名/密码（无需重编译）：
+**多热点自动切换**：STA 配了多个候选热点，按优先级自动挑可见的那个连接（当前热点还在就不切，避免抖动）：
+
+```
+1|mark-test|87654321          ← 优先
+2|Xiaomi_hn1001|hnzf1007.     ← 备用
+```
+
+增改热点无需重编译，编辑板子的 `/etc/wifi-sta.conf`（格式 `优先级|SSID|密码`）后重启服务：
 
 ```sh
-uci set wireless.wifista.ssid='新热点'
-uci set wireless.wifista.key='新密码'
-uci commit wireless && wifi reload
+vi /etc/wifi-sta.conf
+/etc/init.d/wifi-sta-failover restart
 ```
 
 ## 三、首次上线流程（推荐顺序）

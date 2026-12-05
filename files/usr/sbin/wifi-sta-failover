@@ -1,0 +1,96 @@
+#!/bin/sh
+# WiFi STA hotspot failover daemon.
+#
+# OpenWRT UCI supports only one SSID per sta wifi-iface, and the CYW43455
+# single radio cannot run multiple concurrent STA vifs. So we keep ONE sta
+# iface and switch its ssid/key to the best available hotspot from a list.
+#
+# Behaviour:
+#   - Every SCAN_INTERVAL seconds, scan for visible SSIDs.
+#   - Pick the highest-priority (lowest number) candidate that is visible.
+#   - Stickiness: if the CURRENT ssid is still visible, do NOT switch even
+#     if a higher-priority one appears -> avoids flapping.
+#   - Only switch when the current ssid has disappeared, or nothing is
+#     configured yet.
+#
+# Config: /etc/wifi-sta.conf   (priority|ssid|password)
+
+CONF=/etc/wifi-sta.conf
+STA_SECTION=wifista
+SCAN_INTERVAL=60
+STA_IF=""
+
+log() { logger -t wifi-sta-failover "$*"; }
+
+# Find the STA interface name created by netifd (usually sta0 / wlan-sta0).
+find_sta_iface() {
+	local dev
+	for dev in $(iw dev 2>/dev/null | awk '/^[[:space:]]*Interface[[:space:]]/{print $2}'); do
+		iw dev "$dev" station dump >/dev/null 2>&1 || continue
+		# STA vifs have type "managed" and are not the AP (AP has "type AP" in iwinfo)
+		case "$(iw dev "$dev" info 2>/dev/null | awk '/type/{print $2}')" in
+			managed) echo "$dev"; return 0 ;;
+		esac
+	done
+	return 1
+}
+
+# Scan once and print one SSID per line.
+scan_ssids() {
+	local iface="$1"
+	iw dev "$iface" scan 2>/dev/null | sed -n 's/^[[:space:]]*SSID:[[:space:]]*//p' | grep -v '^$' | sort -u
+}
+
+get_current_ssid() {
+	uci -q get "wireless.$STA_SECTION.ssid" 2>/dev/null
+}
+
+apply_ssid() {
+	local ssid="$1" key="$2"
+	uci set "wireless.$STA_SECTION.ssid=$ssid"
+	uci set "wireless.$STA_SECTION.key=$key"
+	uci commit wireless
+	wifi reload >/dev/null 2>&1
+	log "switched STA to '$ssid'"
+}
+
+[ -r "$CONF" ] || { log "config $CONF missing, exiting"; exit 0; }
+
+while true; do
+	[ -n "$STA_IF" ] || STA_IF="$(find_sta_iface)"
+
+	if [ -z "$STA_IF" ]; then
+		log "STA interface not found yet, retrying in 10s"
+		sleep 10
+		continue
+	fi
+
+	visible="$(scan_ssids "$STA_IF")"
+	current="$(get_current_ssid)"
+
+	# Is the current SSID still in range? If so, stay put (stickiness).
+	if [ -n "$current" ] && printf '%s\n' "$visible" | grep -Fqx "$current"; then
+		sleep "$SCAN_INTERVAL"
+		continue
+	fi
+
+	# Current SSID gone (or unset) - pick best-priority visible candidate.
+	best_ssid="" best_key="" best_pri=999999
+	while IFS='|' read -r pri ssid key; do
+		case "$pri" in ''|'#'*) continue ;; esac
+		[ -z "$ssid" ] && continue
+		[ "$pri" -ge "$best_pri" ] && continue
+		printf '%s\n' "$visible" | grep -Fqx "$ssid" || continue
+		best_pri=$pri
+		best_ssid=$ssid
+		best_key=$key
+	done < "$CONF"
+
+	if [ -n "$best_ssid" ] && [ "$best_ssid" != "$current" ]; then
+		apply_ssid "$best_ssid" "$best_key"
+	elif [ -z "$best_ssid" ]; then
+		log "no candidate hotspot in range; keeping '$current'"
+	fi
+
+	sleep "$SCAN_INTERVAL"
+done

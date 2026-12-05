@@ -6,7 +6,8 @@
       |_|   Raspberry Pi 4B / debug build
 
   WiFi AP: SSID OpenWRT-RPi4B / key 12345678  (192.168.1.0/24, same as LAN)
-  WiFi STA: joins mark-test / 87654321  (wwan DHCP, NAT to LAN)
+  WiFi STA: auto-failover list in /etc/wifi-sta.conf
+            1) mark-test / 87654321    2) Xiaomi_hn1001 / hnzf1007.
             NOTE: single radio - AP channel follows STA's channel!
   LAN    : 192.168.1.1  (eth0, DHCP server on)
   SSH    : ssh root@192.168.1.1   port 22  (key or password "openwrt")

@@ -8,7 +8,10 @@
 # both must share one channel. When the STA associates, the AP automatically
 # follows the upstream AP's channel. This is a hardware limitation, not a bug.
 #
-# To join a different upstream WiFi, edit STA_SSID / STA_KEY below.
+# Multiple upstream hotspots are handled by /usr/sbin/wifi-sta-failover,
+# which picks the best available candidate from /etc/wifi-sta.conf.
+# The values below are just the INITIAL sta config (first list entry); the
+# daemon switches ssid/key at runtime. To change candidates, edit that file.
 
 STA_SSID='mark-test'
 STA_KEY='87654321'
