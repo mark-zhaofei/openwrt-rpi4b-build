@@ -20,7 +20,58 @@ STA_SECTION=wifista
 SCAN_INTERVAL=30
 STA_IF=""
 
+# --- Stable address for OTA / SSH ---------------------------------------
+# The STA uplink uses DHCP, so the board's IP changes between reboots and
+# you would have to hunt for it in the router's client list every time.
+# We therefore add a SECOND, fixed address on the same interface, but only
+# when the DHCP lease is inside the subnet below. Tethering to a phone AP
+# (192.168.43.x etc.) or a different network leaves the interface untouched,
+# so this never breaks a foreign uplink.
+# Set STA_ALIAS="" to disable.
+STA_ALIAS="${STA_ALIAS:-192.168.31.92/24}"
+STA_ALIAS_SUBNET="${STA_ALIAS_SUBNET:-192.168.31.}"
+
 log() { logger -t wifi-sta-failover "$*"; }
+
+# Add the fixed alias if (and only if) the current lease is in our home
+# subnet and the address is not already taken by someone else.
+ensure_stable_alias() {
+	local iface="$1" cur ip4
+	[ -n "$STA_ALIAS" ] || return 0
+	ip4="${STA_ALIAS%/*}"
+
+	# Already applied?
+	ip -4 addr show dev "$iface" 2>/dev/null | grep -q "inet ${ip4}/" && return 0
+
+	cur=$(ip -4 addr show dev "$iface" scope global 2>/dev/null | awk '/inet /{print $2; exit}')
+	[ -n "$cur" ] || return 0
+
+	case "$cur" in
+		"$STA_ALIAS_SUBNET"*) ;;
+		*) return 0 ;;	# different network - do not interfere
+	esac
+
+	# Someone else already answers on that address? Then do not squat on it.
+	if ping -c 1 -W 1 "$ip4" >/dev/null 2>&1; then
+		log "stable address $ip4 already in use by another host, skipped"
+		return 0
+	fi
+
+	ip addr add "$STA_ALIAS" dev "$iface" 2>/dev/null && \
+		log "added stable address $STA_ALIAS on $iface (lease: $cur)"
+}
+
+# brcmfmac re-enables power save after some reassociations, which shows up
+# as multi-hundred-ms SSH latency spikes and stalled OTA downloads.
+PS_IFACE=""
+ensure_power_save_off() {
+	local iface="$1"
+	[ "$iface" = "$PS_IFACE" ] && return 0
+	if iw dev "$iface" set power_save off 2>/dev/null; then
+		PS_IFACE="$iface"
+		log "disabled WiFi power save on $iface"
+	fi
+}
 
 # Find the STA interface name created by netifd (usually phy0-sta0).
 # This MUST be re-evaluated on every loop: during early boot netifd may
@@ -53,6 +104,7 @@ apply_ssid() {
 	uci set "wireless.$STA_SECTION.key=$key"
 	uci commit wireless
 	wifi reload >/dev/null 2>&1
+	PS_IFACE=""	# wifi reload resets power save; re-apply on next loop
 	log "switched STA to '$ssid'"
 }
 
@@ -67,6 +119,9 @@ while true; do
 		sleep 10
 		continue
 	fi
+
+	ensure_stable_alias "$STA_IF"
+	ensure_power_save_off "$STA_IF"
 
 	visible="$(scan_ssids "$STA_IF")"
 	current="$(get_current_ssid)"
