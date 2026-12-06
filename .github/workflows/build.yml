@@ -158,21 +158,40 @@ jobs:
           echo "=== preflight: building tools + toolchain first ==="
           make -j"$(nproc)" tools/install toolchain/install
           found=0
+          skipped=0
+          failed=""
           for d in feeds/kenzok8/*/; do
             [ -f "$d/Makefile" ] || continue
             pkg=$(basename "$d")
             grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config || continue
+            # The same package name can ship in several feeds (e.g.
+            # luci-app-dockerman exists in both luci and kenzok8). `feeds
+            # install` keeps only ONE symlink, so the kenzok8 path may simply
+            # not exist and make aborts with the misleading
+            # "No rule to make target 'package/feeds/kenzok8/.../compile'".
+            if [ ! -e "package/feeds/kenzok8/$pkg" ]; then
+              echo "=== preflight: $pkg -> provided by another feed, skipping ==="
+              skipped=$((skipped+1))
+              continue
+            fi
             found=$((found+1))
             echo "=== preflight: $pkg ==="
             if ! make -j1 V=s "package/feeds/kenzok8/${pkg}/compile"; then
               echo "::error::community package '$pkg' failed to compile - see verbose output above"
-              exit 1
+              failed="$failed $pkg"
             fi
           done
           if [ "$found" -eq 0 ]; then
             echo "::warning::no kenzok8 package found in .config - feed name changed?"
           fi
-          echo "preflight OK: $found community package(s) compiled"
+          echo "preflight: $found compiled, $skipped shadowed by another feed"
+          # Report EVERY broken package in one run instead of failing on the
+          # first one - each retry costs ~30min of toolchain build.
+          if [ -n "$failed" ]; then
+            echo "::error::community packages failed:$failed"
+            exit 1
+          fi
+          echo "preflight OK: all community packages compiled"
 
       - name: Build firmware
         working-directory: openwrt
