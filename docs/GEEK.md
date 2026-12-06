@@ -20,7 +20,7 @@
 | 限速 | eqos | EQOS | 按网段/设备限速 |
 | 访客网络 | guest-wifi | 访客网络 | 一键隔离访客 SSID |
 | 微信推送 | wechatpush | 微信推送 | 路由状态/设备上下线推送到微信 |
-| DDNS | ddns-go | DDNS-Go | 家庭宽带动态域名（配合 WireGuard 回家） |
+| DDNS | ddns-scripts + luci-app-ddns | 服务 → 动态 DNS | 家庭宽带动态域名（配合 WireGuard 回家）。**不是 ddns-go**：kenzok8 的 ddns-go 硬编码了 23.05 之前的 golang include 路径，在 24.10 上编译瞬间失败，已改用官方 ddns-scripts |
 | 主题 | argon + argon-config | 主题配置 | 登录背景/毛玻璃/暗色模式可视化配置 |
 | 系统增强 | luci-app-advanced | 高级设置 | 系统信息/分区/各种隐藏设置 |
 | 原有 | ttyd/htop/vim/gdb/rsync/ttyd | 终端 | debug 版全套保留 |
@@ -43,7 +43,7 @@ docker run -d --restart=always -v /mnt/sda1/ql:/ql/data -p 5700:5700 whyour/qing
 
 1. LuCI → 网络 → 接口 → 添加：协议选 WireGuard VPN，生成密钥对，监听 51820
 2. 防火墙放行 UDP 51820（wan zone）
-3. 手机装 WireGuard App，扫码/导入客户端配置（需要 ddns-go 绑一个域名）
+3. 手机装 WireGuard App，扫码/导入客户端配置（需要 ddns-scripts 绑一个域名）
 
 ## 构建信息
 
