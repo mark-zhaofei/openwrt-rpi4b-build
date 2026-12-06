@@ -97,6 +97,34 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      # docker/cli's scripts/build/binary uses $TARGET as its output directory
+      # and falls back to "build". OpenWrt exports TARGET=bcm27xx into the
+      # build environment, so the CLI binary lands in
+      #   $(PKG_BUILD_DIR)/bcm27xx/docker-linux-arm64
+      # while the package install step copies $(PKG_BUILD_DIR)/build/docker:
+      #   install: cannot stat '.../docker-27.3.1/build/docker'
+      # Upstream master fixes it with TARGET=$(PKG_BUILD_DIR)/build, but the
+      # openwrt-24.10 branch never got the backport. Apply the same fix.
+      - name: Patch docker TARGET/output-dir collision
+        working-directory: openwrt
+        run: |
+          MK=feeds/packages/utils/docker/Makefile
+          if [ ! -f "$MK" ]; then
+            echo "::warning::docker Makefile not found, skipping patch"
+            exit 0
+          fi
+          if grep -q 'TARGET=\$(PKG_BUILD_DIR)/build' "$MK"; then
+            echo "already patched upstream"
+          else
+            sed -i 's|^\([[:space:]]*\)GITCOMMIT=\$(PKG_GIT_SHORT_COMMIT)|\1TARGET=$(PKG_BUILD_DIR)/build \\\n\1GITCOMMIT=$(PKG_GIT_SHORT_COMMIT)|' "$MK"
+          fi
+          grep -q 'TARGET=\$(PKG_BUILD_DIR)/build' "$MK" || {
+            echo "::error::failed to patch docker output dir - upstream Makefile changed"
+            sed -n '/define Build\/Compile/,/endef/p' "$MK"
+            exit 1
+          }
+          sed -n '/define Build\/Compile/,/endef/p' "$MK"
+
       - name: Generate .config
         working-directory: openwrt
         env:
