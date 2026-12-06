@@ -151,6 +151,12 @@ jobs:
         working-directory: openwrt
         run: |
           set -u
+          # A bare `package/.../compile` target does NOT pull in the toolchain,
+          # so building it first is mandatory here (this is what `make world`
+          # does at the top level). Skipping it fails with the very misleading
+          # "cp: cannot stat .../lib/ld-musl-*.so*".
+          echo "=== preflight: building tools + toolchain first ==="
+          make -j"$(nproc)" tools/install toolchain/install
           found=0
           for d in feeds/kenzok8/*/; do
             [ -f "$d/Makefile" ] || continue
@@ -163,7 +169,9 @@ jobs:
               exit 1
             fi
           done
-          [ "$found" -eq 0 ] && echo "::warning::no kenzok8 package found in .config - feed name changed?"
+          if [ "$found" -eq 0 ]; then
+            echo "::warning::no kenzok8 package found in .config - feed name changed?"
+          fi
           echo "preflight OK: $found community package(s) compiled"
 
       - name: Build firmware
