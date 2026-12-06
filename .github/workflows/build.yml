@@ -142,62 +142,41 @@ jobs:
             echo "::warning::Repo variable SSH_PUBLIC_KEY is not set. SSH key login will not work; use serial console (115200) instead."
           fi
 
-      # Community (third-party) packages are the only realistic source of
-      # obscure compile failures. OpenWrt's parallel build reports just
-      # "ERROR: package/... failed to build." and swallows the real message,
-      # so we compile these FIRST, one at a time, with V=s. A bad package then
-      # fails in minutes with an actionable error instead of after ~70 min.
-      - name: Preflight - compile community packages verbosely
-        working-directory: openwrt
-        run: |
-          set -u
-          # A bare `package/.../compile` target does NOT pull in the toolchain,
-          # so building it first is mandatory here (this is what `make world`
-          # does at the top level). Skipping it fails with the very misleading
-          # "cp: cannot stat .../lib/ld-musl-*.so*".
-          echo "=== preflight: building tools + toolchain first ==="
-          make -j"$(nproc)" tools/install toolchain/install
-          found=0
-          skipped=0
-          failed=""
-          for d in feeds/kenzok8/*/; do
-            [ -f "$d/Makefile" ] || continue
-            pkg=$(basename "$d")
-            grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config || continue
-            # The same package name can ship in several feeds (e.g.
-            # luci-app-dockerman exists in both luci and kenzok8). `feeds
-            # install` keeps only ONE symlink, so the kenzok8 path may simply
-            # not exist and make aborts with the misleading
-            # "No rule to make target 'package/feeds/kenzok8/.../compile'".
-            if [ ! -e "package/feeds/kenzok8/$pkg" ]; then
-              echo "=== preflight: $pkg -> provided by another feed, skipping ==="
-              skipped=$((skipped+1))
-              continue
-            fi
-            found=$((found+1))
-            echo "=== preflight: $pkg ==="
-            if ! make -j1 V=s "package/feeds/kenzok8/${pkg}/compile"; then
-              echo "::error::community package '$pkg' failed to compile - see verbose output above"
-              failed="$failed $pkg"
-            fi
-          done
-          if [ "$found" -eq 0 ]; then
-            echo "::warning::no kenzok8 package found in .config - feed name changed?"
-          fi
-          echo "preflight: $found compiled, $skipped shadowed by another feed"
-          # Report EVERY broken package in one run instead of failing on the
-          # first one - each retry costs ~30min of toolchain build.
-          if [ -n "$failed" ]; then
-            echo "::error::community packages failed:$failed"
-            exit 1
-          fi
-          echo "preflight OK: all community packages compiled"
-
+      # NOTE: there used to be a "preflight" step here that compiled each
+      # kenzok8 package individually before the real build, to surface verbose
+      # errors early. It was removed because a bare `package/.../compile`
+      # target does not build the kernel, so any package with a kernel module
+      # dependency died with the bogus error
+      #   can't open .../linux-*/linux-6.6.x/.config
+      #   ERROR: package/kernel/linux failed to build.
+      # which looks like a broken community package but is not.
+      # Replaced by: `make -k` (keep going => every broken package is reported
+      # in ONE run) plus a verbose build.log uploaded as an artifact on failure.
       - name: Build firmware
         working-directory: openwrt
         run: |
           make -j"$(nproc)" download
-          make -j"$(nproc)"
+          # Keep the console output short but capture everything to build.log.
+          # -k  : do not stop at the first failing package.
+          # V=s : keep the real compiler error, not just "failed to build."
+          echo "=== building (this takes 45-75 min) ==="
+          set +e
+          make -j"$(nproc)" -k V=s > build.log 2>&1
+          rc=$?
+          set -e
+          echo "=== make returned $rc ==="
+          grep -aE "^ERROR: package/.* failed to build" build.log | sort -u || true
+          tail -n 120 build.log
+          exit $rc
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-failure
+          path: openwrt/build.log
+          retention-days: 3
+          if-no-files-found: ignore
 
       - name: Collect artifacts
         id: fw
