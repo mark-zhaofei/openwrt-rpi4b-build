@@ -84,11 +84,15 @@ jobs:
       - name: Update feeds
         working-directory: openwrt
         run: |
-          # kenzok8 community feed: argon/config, openlist2, fileassistant,
-          # eqos, guest-wifi, adguardhome, advanced
-          # NOTE: kenzok8/ddns-go is intentionally NOT used - its Makefile pins
-          # the pre-23.05 golang include path and fails instantly on 24.10.
-          # DDNS is covered by the official ddns-scripts + luci-app-ddns.
+          # kenzok8 community feed: argon theme/config, fileassistant, eqos,
+          # guest-wifi, adguardhome (LuCI front-end only), advanced.
+          #
+          # DO NOT add kenzok8 **Go** packages (ddns-go, openlist2, ...) on
+          # OpenWrt 24.10: they include the pre-23.05 golang path and die in
+          # a few seconds with NO output at all, which only surfaces as
+          # "ERROR: package/... failed to build." after a full build.
+          # Verified broken on 24.10: ddns-go 6.18.0, openlist2 4.2.10.
+          # Replacements: DDNS -> official ddns-scripts; alist -> docker run.
           echo 'src-git kenzok8 https://github.com/kenzok8/openwrt-packages' >> feeds.conf.default
           ./scripts/feeds update -a
           ./scripts/feeds install -a
@@ -112,7 +116,7 @@ jobs:
           MISSING=0
           for pkg in dropbear openssh-sftp-server ttyd luci-app-ttyd gdb gdbserver strace tcpdump htop lsof vim bash curl ca-certificates rsync socat screen luci luci-i18n-base-zh-cn \
             docker luci-app-dockerman samba4-server luci-app-samba4 aria2 luci-app-aria2 smartdns luci-app-smartdns netdata nlbwmon luci-app-nlbwmon luci-app-banip wireguard-tools luci-proto-wireguard luci-app-statistics \
-            luci-theme-argon luci-app-argon-config luci-app-openlist2 luci-app-fileassistant luci-app-eqos luci-app-guest-wifi ddns-scripts luci-app-ddns luci-app-adguardhome luci-app-advanced; do
+            luci-theme-argon luci-app-argon-config luci-app-fileassistant luci-app-eqos luci-app-guest-wifi ddns-scripts luci-app-ddns luci-app-adguardhome luci-app-advanced; do
             if ! grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
               echo "::error::Package '$pkg' was NOT selected - build will miss it"
               MISSING=$((MISSING+1))
@@ -137,6 +141,30 @@ jobs:
           else
             echo "::warning::Repo variable SSH_PUBLIC_KEY is not set. SSH key login will not work; use serial console (115200) instead."
           fi
+
+      # Community (third-party) packages are the only realistic source of
+      # obscure compile failures. OpenWrt's parallel build reports just
+      # "ERROR: package/... failed to build." and swallows the real message,
+      # so we compile these FIRST, one at a time, with V=s. A bad package then
+      # fails in minutes with an actionable error instead of after ~70 min.
+      - name: Preflight - compile community packages verbosely
+        working-directory: openwrt
+        run: |
+          set -u
+          found=0
+          for d in feeds/kenzok8/*/; do
+            [ -f "$d/Makefile" ] || continue
+            pkg=$(basename "$d")
+            grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config || continue
+            found=$((found+1))
+            echo "=== preflight: $pkg ==="
+            if ! make -j1 V=s "package/feeds/kenzok8/${pkg}/compile"; then
+              echo "::error::community package '$pkg' failed to compile - see verbose output above"
+              exit 1
+            fi
+          done
+          [ "$found" -eq 0 ] && echo "::warning::no kenzok8 package found in .config - feed name changed?"
+          echo "preflight OK: $found community package(s) compiled"
 
       - name: Build firmware
         working-directory: openwrt
