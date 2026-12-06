@@ -85,7 +85,10 @@ jobs:
         working-directory: openwrt
         run: |
           # kenzok8 community feed: argon/config, openlist2, fileassistant,
-          # eqos, guest-wifi, wechatpush, ddns-go, adguardhome, advanced
+          # eqos, guest-wifi, adguardhome, advanced
+          # NOTE: kenzok8/ddns-go is intentionally NOT used - its Makefile pins
+          # the pre-23.05 golang include path and fails instantly on 24.10.
+          # DDNS is covered by the official ddns-scripts + luci-app-ddns.
           echo 'src-git kenzok8 https://github.com/kenzok8/openwrt-packages' >> feeds.conf.default
           ./scripts/feeds update -a
           ./scripts/feeds install -a
@@ -109,7 +112,7 @@ jobs:
           MISSING=0
           for pkg in dropbear openssh-sftp-server ttyd luci-app-ttyd gdb gdbserver strace tcpdump htop lsof vim bash curl ca-certificates rsync socat screen luci luci-i18n-base-zh-cn \
             docker luci-app-dockerman samba4-server luci-app-samba4 aria2 luci-app-aria2 smartdns luci-app-smartdns netdata nlbwmon luci-app-nlbwmon luci-app-banip wireguard-tools luci-proto-wireguard luci-app-statistics \
-            luci-theme-argon luci-app-argon-config luci-app-openlist2 luci-app-fileassistant luci-app-eqos luci-app-guest-wifi luci-app-ddns-go luci-app-adguardhome luci-app-advanced; do
+            luci-theme-argon luci-app-argon-config luci-app-openlist2 luci-app-fileassistant luci-app-eqos luci-app-guest-wifi ddns-scripts luci-app-ddns luci-app-adguardhome luci-app-advanced; do
             if ! grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
               echo "::error::Package '$pkg' was NOT selected - build will miss it"
               MISSING=$((MISSING+1))
@@ -173,10 +176,12 @@ jobs:
           files: artifacts/*
           generate_release_notes: false
 
-      # Save download/ccache ONLY after a fully successful build.
+      # Save download/ccache even when the build fails, so the next attempt
+      # (e.g. after one bad third-party package) reuses compiled objects.
       # staging_dir is intentionally never cached (see restore step note).
       - name: Save downloads and ccache
-        if: ${{ success() }}
+        if: ${{ always() }}
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: |
