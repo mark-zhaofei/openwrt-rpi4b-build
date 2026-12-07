@@ -1,0 +1,149 @@
+# 分支与标签管理规范
+
+本仓库同时承担三件事：**构建验证**、**新特性开发**、**交付可用固件**。
+这三种职责的失败代价完全不同，混在一条分支上会导致「唯一可用的固件」
+被每一次试错推离可构建状态。本文定义如何把它们分开。
+
+## 现状问题（2026-12-07 实测）
+
+| 指标 | 值 |
+| --- | --- |
+| 构建总次数 | 32 |
+| 成功 | 5（15.6%） |
+| 失败 | 13（40.6%） |
+| 取消 | 13（40.6%，新提交顶掉旧任务） |
+| tag 数量 | 1（`v1.0-debug`，指向 2026-12-05 的 `d71162b9`） |
+| 该 tag 之后的提交 | 39 个，**无任何新 tag** |
+
+典型模式：`feat` 提交 → 立即连挂 2–4 个 `fix` → 才可能出包。
+根因不是技术难度，而是 **main 同时是开发分支、验证分支、交付分支**。
+
+## 分支模型
+
+```
+dev   ──●──●──●──●──●       试验场：新包、新特性、允许连挂
+         \       \
+          \       ●──●      PR + 验证后合入
+           \             \
+main  ──────●──────────────●   交付线：任何时刻 checkout 都必须能构建
+                            \
+                             ●  tag fw-stable-v24.10.8-1
+```
+
+### 各分支职责
+
+| 分支 | 允许什么 | 禁止什么 | 构建产物 |
+| --- | --- | --- | --- |
+| `dev` | 任意试验、连续失败、直接 push | 打 `fw-stable-*` tag | Artifact，保留 7 天 |
+| `main` | 只接受已验证的合并（PR） | 直接 push 功能改动 | Artifact 30 天 + 可打 stable tag |
+
+### 合并流程
+
+```
+1. 在 dev 上开发、提交、观察 CI
+2. CI 通过后，把固件刷到板子上跑 scripts/verify.sh
+3. verify.sh 退出码 0 或 3  → 提 PR: dev → main
+4. main 上 CI 再绿一次     → 打 fw-stable tag
+```
+
+**为什么第 2 步不能省**：CI 只证明「能出包」，不证明「板子上能用」。
+历史上出现过编译全绿、刷进去 WiFi 拿不到 IP 的情况，那时板子只能插卡重烧。
+
+## 标签规范
+
+| 前缀 | 用途 | 允许打的条件 | 是否建 Release |
+| --- | --- | --- | --- |
+| `fw-stable-v<owrt>-<n>` | 正式可用固件 | `verify.sh` 退出码 0/3 | 是（`prerelease=false`） |
+| `fw-rc-v<owrt>-<n>-rc<m>` | 候选固件 | CI 绿即可 | 是（`prerelease=true`） |
+| 其它 | 禁止 | — | — |
+
+`<owrt>` 是上游 OpenWrt 版本（如 `24.10.8`）。**必须写进 tag 名**，因为上游
+版本升级会同时改变全部 package 的行为，这个信息从 commit 看不出来。
+
+示例：
+
+```
+fw-stable-v24.10.8-1
+fw-stable-v24.10.8-2
+fw-rc-v24.10.8-3-rc1
+```
+
+### 历史 tag 处理
+
+`v1.0-debug` 保留不动，但要知道它**不含**以下后来的功能：
+
+- NAS 栈（samba4 / aria2）
+- 调试工具链补齐（lspci / lsusb / ethtool / procps-ng）
+- MusicBox、OTA 升级、GitHub 加速
+- 本文档及 verify.sh
+
+它对应的源码是 `d71162b9`。后续若要追溯，请以 `/etc/firmware-version`（见下）为准。
+
+## 固件身份溯源
+
+问题：固件刷到板子上之后，无法知道它来自哪个 commit。
+
+解决：构建时生成 `/etc/firmware-version`：
+
+```
+tag=fw-stable-v24.10.8-1
+commit=e1f6e4b70e98b866fb8474fbdbab1701c8276fe3
+build_time=2026-12-07T04:00:31Z
+openwrt_ref=v24.10.8
+run_number=32
+branch=main
+```
+
+板上随时可查：
+
+```sh
+cat /etc/firmware-version
+```
+
+`verify.sh` 的第 6.2 项会校验它存在且含 tag/commit，缺失即 FAIL。这是标签
+方案能真正落地的技术前提 —— 否则 tag 只是仓库侧标记，与手上的固件对不上号。
+
+## 上板验证
+
+```sh
+# 在 PC 侧，先单独确认 SSH 可达（脚本内部无法自检这一项）
+ssh -o BatchMode=yes -o ConnectTimeout=8 rpi4b true && echo "SSH OK"
+
+# 再把验证脚本送进去执行
+ssh rpi4b 'sh -s' < scripts/verify.sh
+```
+
+退出码含义：
+
+| 退出码 | 含义 | 可否打 stable |
+| --- | --- | --- |
+| 0 | 全部通过 | 可以 |
+| 1 | **远程通道（第 1 组）失败** | **绝对不可以**，刷进去等于变砖 |
+| 2 | 仅非远程组失败 | 不可以，最多打 rc |
+| 3 | 全部通过但有 WARN | 可以，WARN 记进 tag 说明 |
+
+## 不该被 verify.sh 卡住的东西
+
+以下项坏了不影响远程调试，属于功能验证，不进放行门槛：
+
+- samba4 / aria2 / Docker 是否正常工作
+- WireGuard 能否握手（依赖外部对端）
+- MusicBox / DLNA 投送（依赖客户端）
+- 网速、延迟等波动指标
+- 长期稳定性（单独做观察期，另议）
+
+## 常用命令
+
+```sh
+# 建 dev 分支（从当前 main 切出）
+git switch -c dev main && git push -u origin dev
+
+# 打候选 tag
+git tag -a fw-rc-v24.10.8-3-rc1 -m "rc1: <一句话说明>" && git push origin fw-rc-v24.10.8-3-rc1
+
+# 验证通过后打正式 tag
+git tag -a fw-stable-v24.10.8-2 -m "verified: <verify.sh 结论摘要>" && git push origin fw-stable-v24.10.8-2
+
+# 列出所有固件 tag 及其指向
+git tag -l 'fw-*' --format='%(refname:short) %(objectname:short) %(creatordate:short)'
+```
