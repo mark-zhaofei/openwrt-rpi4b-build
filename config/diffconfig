@@ -86,14 +86,16 @@ CONFIG_PACKAGE_docker=y
 CONFIG_PACKAGE_luci-app-dockerman=y
 
 # ---- Geek/Fun stack: NAS & downloads ---------------------------------
-# samba4 已于 2026-12-07 摘除（方案A）。原因：feeds/packages/net/samba4 在
-# musl + aarch64 下打包失败，构建中断点固定为
-#   source3/librpc/idl/ads.idl:2:10: fatal error: config.h: No such file or directory
-#   -> package/install Error 255 -> .package_install Error 2 -> toplevel.mk world Error 2
-# 该缺陷来自 2026-12-05 引入 NAS 栈的那次提交，与基线工具链无关（新增包全部通过
-# Generate .config）。等上游修好或改用 samba36/kmod-fs-cifs 方案再恢复。
-# CONFIG_PACKAGE_samba4-server=y
-# CONFIG_PACKAGE_luci-app-samba4=y
+# samba4 是【可用】的，不要因为日志里的 `ads.idl: fatal error: config.h` 就摘掉它。
+# 实证（run 28 同一份 build.log 的正向证据，四步全过）：
+#   Generating index for package ./samba4-server_4.18.11-r1_aarch64_cortex-a72.ipk
+#   Installing samba4-server (4.18.11-r1) to root...
+#   Configuring samba4-server.
+# 那条 fatal error 只是 waf 并行 task 内的非致命报错，waf 随后照常跑完 [605/667]
+# 并产出完整 ipk。构建真正的失败点是 opkg 的文件冲突，与 samba4 无关，详见
+# docs/DEBUG.md 第 9 节。
+CONFIG_PACKAGE_samba4-server=y
+CONFIG_PACKAGE_luci-app-samba4=y
 CONFIG_PACKAGE_aria2=y
 CONFIG_PACKAGE_luci-app-aria2=y
 
