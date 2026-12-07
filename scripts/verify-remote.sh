@@ -3,17 +3,19 @@
 # Resolve the board's current address, then run verify.sh on it.
 #
 # Why this wrapper exists: the board gets its address over WiFi DHCP, and it
-# has already moved once (.35 -> .60). A hard-coded IP in ~/.ssh/config turns
-# "board is fine" into "I cannot reach the board". So resolve by MAC prefix
-# first, and only fall back to the configured alias.
+# has already moved twice (.35 -> .60 -> .135, the last one caused by a
+# sysupgrade that rewrote the partition table). A hard-coded IP in
+# ~/.ssh/config turns "board is fine" into "I cannot reach the board". So
+# resolve by MAC prefix first, and only fall back to the configured alias.
 #
 # The WiFi (STA) MAC prefix is DE-A6-32. It is NOT DC-A6-32 -- that is eth0,
 # and searching for it after a WiFi-only boot finds nothing.
 #
 # Usage (run on the PC, not on the board):
 #     sh scripts/verify-remote.sh                    # auto-discover
-#     sh scripts/verify-remote.sh 192.168.137.60     # force an address
-#     KEEP_REPORT=report.txt sh scripts/verify-remote.sh
+#     sh scripts/verify-remote.sh <ip>               # force an address
+#     KEEP_REPORT=1 sh scripts/verify-remote.sh      # save to reports/
+#     KEEP_REPORT=report.txt sh scripts/verify-remote.sh   # save to a named file
 #
 # Exit codes are those of verify.sh (0/1/2/3). If the board cannot be reached
 # at all this exits 1, the same code as "remote channel failed", because
@@ -22,6 +24,9 @@
 set -u
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# repo root, for writing reports/ -- normalised so the path printed back to the
+# user does not contain "scripts/../reports".
+ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 # MAC is normalised to bare lowercase hex by arp_entries(), so the prefix
 # used for matching must be bare hex too. Writing "de-a6-32" here was a real
 # bug: it never matched, and the lookup silently fell through to the SSH
@@ -102,8 +107,14 @@ fi
 # ----------------------------------------------------------------- verify
 # Redirect to a file rather than piping: a pipe replaces the exit status with
 # that of grep/head, silently turning a FAIL into a success.
+#
+# The temp file is created under the repo (not mktemp's default) because
+# mktemp on Git Bash/Windows hands back a path with a drive prefix, and the
+# sandbox refuses to delete those. Keeping it repo-local is also handy when a
+# run dies halfway and you want to see what the board actually printed.
 
-OUT=$(mktemp 2>/dev/null || echo "/tmp/verify-out.$$")
+mkdir -p "$ROOT_DIR/.tmp"
+OUT="$ROOT_DIR/.tmp/verify-out.$$"
 ssh -o BatchMode=yes -o ConnectTimeout=10 "root@$BOARD_IP" 'sh -s' \
 	< "$SCRIPT_DIR/verify.sh" > "$OUT" 2>&1
 RC=$?
@@ -111,8 +122,26 @@ RC=$?
 cat "$OUT"
 
 if [ -n "${KEEP_REPORT:-}" ]; then
-	cp "$OUT" "$KEEP_REPORT"
-	echo "report saved to $KEEP_REPORT"
+	# KEEP_REPORT=1 used to be taken literally as a filename, so the report
+	# landed in a file called "1" in the current directory -- easy to miss and
+	# impossible to tell apart from a typo. Treat the boolean-ish values as
+	# "save under reports/" and anything else as an explicit path.
+	case "$KEEP_REPORT" in
+	1|true|yes|on)
+		mkdir -p "$ROOT_DIR/reports"
+		DEST="$ROOT_DIR/reports/verify-$(date +%Y%m%d-%H%M%S).txt"
+		;;
+	*)
+		DEST="$KEEP_REPORT"
+		;;
+	esac
+	mkdir -p "$(dirname "$DEST")" 2>/dev/null || true
+	if cp "$OUT" "$DEST" 2>/dev/null; then
+		echo "report saved to $DEST"
+		rm -f "$OUT"
+	else
+		echo "WARNING: could not save the report to $DEST (kept at $OUT)" >&2
+	fi
 else
 	rm -f "$OUT"
 fi
