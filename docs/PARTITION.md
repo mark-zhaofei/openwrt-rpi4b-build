@@ -5,7 +5,66 @@
 写这份文档的原因：这两件事直接相关，但在上游文档里都不明显，很容易在
 「改了大小却不知道为什么 /overlay 还是小」之间反复。
 
-## 现状（run 32 之前那版固件，板子 192.168.137.60）
+改完之后的实测结果在下一节，推算部分保留在后面作对照。
+
+## 改完之后的实测结果（run 33 产物，已刷板）
+
+`PARTSIZE=512` 的效果在**两个层面**都拿到了证据，不需要靠推断。
+
+### 证据一：镜像文件内的分区表（刷机前就能验）
+
+直接读 sysupgrade 镜像的 MBR，改前改后差别一目了然：
+
+```
+p1: type=0x0c  start=8192    count=131072  =  64.0 MiB   (kernel, vfat)
+p2: type=0x83  start=147456  count=1048576 = 512.0 MiB   (rootfs)   ← 关键
+```
+
+p2 从 104 MiB 的 212992 扇区变成 **1048576 扇区 = 536870912 字节 = 512 MiB**，
+与 `CONFIG_TARGET_ROOTFS_PARTSIZE=512` 精确相等。
+
+镜像文件本身只有 168.28 MiB，结构是：
+
+| 位置 | 内容 | 实测 |
+| --- | --- | --- |
+| offset 8192 扇区 (4 MiB) | p1 起点 | `mkfs.fat` 签名 |
+| offset 147456 扇区 (72 MiB) | p2 起点 | **`hsqs` 魔数**（squashfs） |
+| 72 MiB 起，squashfs 实际长度 | rootfs 只读部分 | **96.28 MiB** |
+| p2 声明 512 MiB，减去上面 96.28 | 未写入文件的空白区 | 约 415.7 MiB |
+
+那个 96.28 MiB 和构建日志里的 `Filesystem size 98590.79 Kbytes (96.28 Mbytes)`
+逐字一致，说明读到的就是同一段数据。
+
+### 证据二：刷到板上之后的分区与 overlay
+
+`sysupgrade -T` 干跑会先告诉你它打算走哪条路，这句是决定性的：
+
+```
+upgrade: Reading partition table from bootdisk...
+upgrade: Reading partition table from image...
+Partition layout has changed. Full image will be written.
+```
+
+然后刷入，重启后实测：
+
+| 项 | 刷前 | 刷后 | 说明 |
+| --- | --- | --- | --- |
+| `/sys/class/block/mmcblk0p2/size` | 212992 | **1048576** | 104 MiB → 512 MiB |
+| 换算字节 | 109051904 | **536870912** | 正好 512 MiB |
+| `/proc/partitions` p2 | 106496 KB | **524288 KB** | 单位是 KB，不是扇区 |
+| `df -h /overlay` 总量 | 80.1 M | **413.7 M** | 涨了 5.2 倍 |
+| `df -h /overlay` 可用 | 59.7 M | **356.7 M** | |
+
+**`/overlay` 是 413.7 M，不是 512 M** —— 这正好印证了下面「共用空间」那一节：
+p2 涨到 512 MiB 后，squashfs（96.28 MiB）和可写层共用这 512 MiB，
+可写层 ≈ 512 − 96.28 ≈ 415.7 MiB，减去 ext4 元数据后可用 413.7 M。
+换句话说，**p2 有多大，squashfs 与 overlay 之和就只能有多大**。
+
+另外，刷完后板子的 DHCP 地址从 `.60` 漂到 `.135`（分区表重写导致重新入网），
+`~/.ssh/config` 里的 `rpi4b` 别名要跟着改，或者直接用
+`sh scripts/verify-remote.sh` 自动解析。
+
+## 改之前的布局（改前那版固件，板子在 192.168.137.60）
 
 ```
 /dev/mmcblk0        31166976 扇区 = 30436 MB   (32GB 卡)
@@ -35,7 +94,11 @@
 > 这张卡是 32GB 的，但系统只占了前面 168 MB。后面 30 GB 从未被分配。
 > 所以 `/overlay` 只有 80 MB **不是卡小，是分区没长大**。
 
-## 把 PARTSIZE 改成 512 之后
+## 把 PARTSIZE 改成 512 之后（以下是改之前的推算，已被上一节实测证实）
+
+这一节写改名之前的推理过程，留着是因为它解释了**为什么是 512 而不是 256**，
+以及失败点为什么由这个符号控制。结论部分已由上面的实测取代：
+overlay 实际 413.7 M，与这里推算的「约 400 MB 出头」一致。
 
 `config/Config-images.in` 里 `TARGET_ROOTFS_PARTSIZE` 的默认值就是 104
 （单位 MiB），此前 `.config` 里从未写过这个符号，因此一直吃默认值。run 32
@@ -123,43 +186,58 @@ fi
 
 也就是说重建期间 p1（/boot）可能短暂“消失”，这是预期行为，重启后恢复。
 
-## 升级步骤（当前地址 192.168.137.60）
+## 升级步骤（这套步骤实际跑通过一次，2026-12-07）
+
+地址**每次都可能变**，下面写成 `$B`，不要硬编码：
 
 ```sh
-# 0. 找到板子当前地址（会漂移，别硬编码）
-sh scripts/verify-remote.sh     # 第一行就会打印 board: <ip>
+B=$(sh scripts/verify-remote.sh | sed -n 's/^board: (\S+).*/\1/p')
+# 脚本第一行就打印 "board: <ip>   (resolved via ...)"
 
-# 1. 备份配置并拉回电脑
-ssh root@192.168.137.60 sysupgrade -b /tmp/backup.tar.gz
-scp root@192.168.137.60:/tmp/backup.tar.gz ./
+# 1. 备份配置并拉回电脑（8304 字节 / 43 项实测）
+ssh root@$B 'sysupgrade -b /tmp/backup.tar.gz'
+scp root@$B:/tmp/backup.tar.gz ./backup-$(date +%Y%m%d-%H%M%S).tar.gz
 
 # 2. 传固件（必须是 squashfs-sysupgrade，不是 factory）
-scp openwrt-bcm27xx-bcm2711-rpi-4-squashfs-sysupgrade.img.gz \
-    root@192.168.137.60:/tmp/fw.img.gz
+#    实测 110 MB 在热点链路上约 11 秒
+scp openwrt-bcm27xx-bcm2711-rpi-4-squashfs-sysupgrade.img.gz root@$B:/tmp/fw.img.gz
 
-# 3. 校验（对比发布页 sha256sums.txt）
-ssh root@192.168.137.60 sha256sum /tmp/fw.img.gz
+# 3. 两端校验 sha256（本地 vs 板上，必须一致才继续）
+sha256sum openwrt-bcm27xx-bcm2711-rpi-4-squashfs-sysupgrade.img.gz
+ssh root@$B 'sha256sum /tmp/fw.img.gz'
 
-# 4. 干跑一次，确认镜像和配置都能解析（不写盘）
-ssh root@192.168.137.60 'sysupgrade -T /tmp/fw.img.gz'
+# 4. 干跑一次（不写盘），确认输出里有这两行才算能刷
+ssh root@$B 'sysupgrade -T /tmp/fw.img.gz'
+#   upgrade: Reading partition table from bootdisk...
+#   upgrade: Reading partition table from image...
+#   Partition layout has changed. Full image will be written.
 
 # 5. 正式升级（保配置）。写入时 SSH 会主动断开，这是正常的
-ssh root@192.168.137.60 'sysupgrade -v /tmp/fw.img.gz'
+ssh root@$B 'sysupgrade -v /tmp/fw.img.gz'
 
-# 6. 等 1~3 分钟，确认回来，并核对新分区大小
+# 6. 等它回来 —— 注意 IP 很可能变了，不要死等原地址
 sh scripts/verify-remote.sh
-ssh root@192.168.137.60 'df -h /overlay; cat /sys/class/block/mmcblk0p2/size'
+ssh root@$B 'cat /sys/class/block/mmcblk0p2/size; df -h /overlay | tail -1'
 ```
 
-**第 6 步的 p2 扇区数应从 212992（104 MB）变成约 1048576（512 MB）**，
+**第 6 步的 p2 扇区数应从 212992（104 MiB）变成 1048576（512 MiB）**，
 这是「PARTSIZE 确实生效了」最硬的证据，比看 `df` 更可靠。
+
+### 实测踩到的两个时间坑
+
+1. **刷完 IP 会变**：本次 `.60` → `.135`。板上 ARP 条目在 Windows 上可能是
+   **静态**的（`arp -a` 显示"静态"），删不掉也不会刷新，所以"ARP 里有 .60"
+   不等于板子在线。判断在线要用 `Test-Connection`/`ping`，不是看 ARP 表。
+2. **`partx` 重建期间 p1 会短暂消失**：这期间板上 `mmcblk0p1` 可能不存在，
+   属于预期行为，不要去干预。
 
 ## 别踩的坑
 
 1. **不要用 `sysupgrade -p`**：它跳过分区表恢复，p2 会保持 104 MB，
    `/overlay` 依旧是 80 MB —— 等于白改 PARTSIZE。
 2. **不要用 `ext4-sysupgrade`**：这个目标和本文的 squashfs+overlay 布局不兼容。
-3. **卡上剩 30 GB 闲置**：目前没有自动扩容。等 p2 到 512 MB 后如果还想要更大，
-   再单独做 growsd 方案；不要在改 PARTSIZE 的同一次里叠加，出问题无法区分。
+3. **卡上剩 30 GB 闲置**：目前没有自动扩容。p2 已到 512 MiB，若要更大再单独
+   做 growsd 方案；不要在改 PARTSIZE 的同一次里叠加，出问题无法区分。
 4. **升级前先跑一遍 `verify.sh` 存档**：升级后配置虽会恢复，但若新固件把
    WiFi 弄坏，手上那份 PASS 报告就是「回到旧固件应该长什么样」的参照。
+   用 `KEEP_REPORT=1 sh scripts/verify-remote.sh`，报告会存到 `reports/`。
