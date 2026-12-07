@@ -10,9 +10,11 @@
 ```
 /dev/mmcblk0        31166976 扇区 = 30436 MB   (32GB 卡)
 ├── mmcblk0p1        65536 扇区 =    64 MB      vfat, 挂 /boot
-└── mmcblk0p2       106496 扇区 =   104 MB      squashfs (魔数 hsqs)
-    └── loop0       187008 扇区 =    91 MB      backing_file = /mmcblk0p2
-        └── /overlay  ext4, 实测可用 80.1M
+└── mmcblk0p2       106496 扇区 =   104 MB      容器分区
+    ├── [0 .. 12MB)                             squashfs 只读镜像 (魔数 hsqs)
+    └── loop0  offset=13303808 (12MB)           剩余部分当 ext4 可写层
+        size = 187008 扇区 = 91 MB               <- 104 - 12 = 92，吻合
+        └── /overlay  挂载点，实测可用 80.1M
 ```
 
 关键事实：
@@ -20,11 +22,15 @@
 | 项 | 值 | 说明 |
 | --- | --- | --- |
 | p2 分区大小 | **104 MB** | 正是 `TARGET_ROOTFS_PARTSIZE` 上游默认值 |
-| p2 文件系统 | squashfs (`hsqs`) | 只读压缩镜像 |
-| /overlay 载体 | `loop0`，backing = `/mmcblk0p2` | p2 内部再切出可写层 |
-| /overlay 可用 | 80.1 M（19% used） | 被 104 MB 分区**硬限制** |
+| squashfs 只读部分 | 12 MB（`loop.offset`） | 压缩后的 /rom |
+| loop0（可写层） | 91 MB，offset 12 MB | 直接在**同一个 p2 内部**切出来 |
+| /overlay 可用 | 80.1 M（19% used） | 91 MB 减去 ext4 元数据 |
 | 卡总容量 | 30436 MB | |
 | 实际使用 | 64 + 104 = **168 MB** | 卡上约 **30 GB 闲置未分配** |
+
+**这个结构是理解一切的关键**：`/overlay` 不是独立分区，而是 p2 **内部**
+由 `loop.offset` 切出来的一个区间。squashfs 和 ext4 可写层**共用 p2 的
+104 MB**，所以 p2 有多大，两者之和就只能有多大。
 
 > 这张卡是 32GB 的，但系统只占了前面 168 MB。后面 30 GB 从未被分配。
 > 所以 `/overlay` 只有 80 MB **不是卡小，是分区没长大**。
@@ -41,9 +47,16 @@ error: ext4_allocate_best_fit_partial: failed to allocate 1603 blocks, out of sp
 23.98% of uncompressed filesystem size (411144.75 Kbytes)   <- rootfs 401 MiB
 ```
 
-改成 512 后，构建出的镜像里 p2 就是 512 MiB，`/overlay` 随之从 80 MB
-涨到约 430 MB（512 减去 squashfs 占用）。这**顺带解决了「overlay 太小」
-这个一直存在的问题**，不需要额外的分区扩容脚本。
+改成 512 后，构建出的镜像里 p2 就是 512 MiB。按上面测出的结构，
+`/overlay` 的可写层也会随之变大：可写层 ≈ p2 − squashfs（压缩后约 96 MB，
+即构建日志里的 `snapshot 96.28 MB`）。也就是**约 400 MB 出头**，而不是
+简单的「512 减去一点」。这**顺带解决了「overlay 太小」这个一直存在的问题**，
+不需要额外的分区扩容脚本。
+
+> 注意一个容易想错的地方：`/overlay` 不是「p2 剩下的全部空间」那么宽松。
+> squashfs 和 ext4 可写层**共用 p2 内的同一块区域**，两者之和受 p2 上限约束。
+> 所以 p2 从 104 涨到 512，可写层大约从 80 MB 涨到 400 MB 量级，
+> 而不是涨到 512。
 
 ### sysupgrade 会不会因此失败？
 
