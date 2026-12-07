@@ -1,0 +1,114 @@
+#!/bin/sh
+#
+# Resolve the board's current address, then run verify.sh on it.
+#
+# Why this wrapper exists: the board gets its address over WiFi DHCP, and it
+# has already moved once (.35 -> .60). A hard-coded IP in ~/.ssh/config turns
+# "board is fine" into "I cannot reach the board". So resolve by MAC prefix
+# first, and only fall back to the configured alias.
+#
+# The WiFi (STA) MAC prefix is DE-A6-32. It is NOT DC-A6-32 -- that is eth0,
+# and searching for it after a WiFi-only boot finds nothing.
+#
+# Usage (run on the PC, not on the board):
+#     sh scripts/verify-remote.sh                    # auto-discover
+#     sh scripts/verify-remote.sh 192.168.137.60     # force an address
+#     KEEP_REPORT=report.txt sh scripts/verify-remote.sh
+#
+# Exit codes are those of verify.sh (0/1/2/3). If the board cannot be reached
+# at all this exits 1, the same code as "remote channel failed", because
+# being unable to reach the board IS a remote-channel failure.
+
+set -u
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# MAC is normalised to bare lowercase hex by arp_entries(), so the prefix
+# used for matching must be bare hex too. Writing "de-a6-32" here was a real
+# bug: it never matched, and the lookup silently fell through to the SSH
+# alias, which is exactly the fragile path this wrapper is meant to avoid.
+MAC_PREFIX="dea632"
+POOL="192.168.137"
+
+# arp_lookup IP -> prints "IP MAC" from the local ARP cache, or nothing.
+# `arp -a` output is localised (Chinese Windows prints a header line), so
+# match on the address + MAC pattern rather than on column positions.
+arp_entries() {
+	arp -a 2>/dev/null | tr -d '\r' \
+		| grep -oE "$POOL\.[0-9]+[[:space:]]+[0-9a-fA-F:-]{11,17}" \
+		| tr -d '-' | tr 'A-F' 'a-f' | tr -s ' '
+}
+
+# ---------------------------------------------------------------- resolve
+
+BOARD_IP=""
+HOW=""
+
+if [ $# -ge 1 ] && [ -n "$1" ]; then
+	BOARD_IP="$1"
+	HOW="argument"
+else
+	# 1. ARP cache by STA MAC prefix (fastest, no traffic)
+	hit=$(arp_entries | awk -v p="$MAC_PREFIX" '$2 ~ p {print $1; exit}')
+	if [ -n "$hit" ]; then
+		BOARD_IP="$hit"
+		HOW="arp ($MAC_PREFIX)"
+	fi
+
+	# 2. configured alias, if it still answers
+	if [ -z "$BOARD_IP" ] && ssh -o BatchMode=yes -o ConnectTimeout=6 \
+		rpi4b true >/dev/null 2>&1; then
+		BOARD_IP=$(ssh -G rpi4b 2>/dev/null | awk '$1=="hostname"{print $2; exit}')
+		HOW="ssh alias rpi4b"
+	fi
+
+	# 3. ping sweep to repopulate the ARP cache, then look again.
+	#    Deliberately does NOT try SSH on every host: 254 SSH handshakes
+	#    take minutes and trip fail2ban-style lockouts. A sweep only needs
+	#    the ARP entry, and the prefix match identifies the board.
+	if [ -z "$BOARD_IP" ]; then
+		i=1
+		while [ "$i" -le 254 ]; do
+			ping -c 1 -W 1 "$POOL.$i" >/dev/null 2>&1 &
+			i=$((i + 1))
+		done
+		wait
+		sleep 1
+		hit=$(arp_entries | awk -v p="$MAC_PREFIX" '$2 ~ p {print $1; exit}')
+		[ -n "$hit" ] && { BOARD_IP="$hit"; HOW="ping sweep + arp"; }
+	fi
+fi
+
+if [ -z "$BOARD_IP" ]; then
+	echo "ERROR: cannot find the board on $POOL.0/24." >&2
+	echo "  * the PC side of the hotspot should be $POOL.1 -- check it is up" >&2
+	echo "  * if the board just booted, DHCP may still be in progress" >&2
+	echo "  * serial console GPIO14/15 (ttyS0) 115200 8N1 is the rescue path" >&2
+	exit 1
+fi
+
+echo "board: $BOARD_IP   (resolved via $HOW)"
+
+if ! ssh -o BatchMode=yes -o ConnectTimeout=8 "root@$BOARD_IP" true 2>/dev/null; then
+	echo "ERROR: $BOARD_IP answers but SSH does not. Board is up, channel is broken." >&2
+	exit 1
+fi
+
+# ----------------------------------------------------------------- verify
+# Redirect to a file rather than piping: a pipe replaces the exit status with
+# that of grep/head, silently turning a FAIL into a success.
+
+OUT=$(mktemp 2>/dev/null || echo "/tmp/verify-out.$$")
+ssh -o BatchMode=yes -o ConnectTimeout=10 "root@$BOARD_IP" 'sh -s' \
+	< "$SCRIPT_DIR/verify.sh" > "$OUT" 2>&1
+RC=$?
+
+cat "$OUT"
+
+if [ -n "${KEEP_REPORT:-}" ]; then
+	cp "$OUT" "$KEEP_REPORT"
+	echo "report saved to $KEEP_REPORT"
+else
+	rm -f "$OUT"
+fi
+
+exit $RC

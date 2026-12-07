@@ -34,6 +34,17 @@
 #     rows appear in interactive mode only. So proving per-CPU visibility
 #     with `top -1 -bn1` cannot work - use `mpstat -P ALL` row count.
 #   * RF signal is in `iw dev <if> link`, not in `iw dev <if> info`.
+#   * Do NOT pipe the remote run through grep/head when you need the exit
+#     code: `ssh rpi4b 'sh -s' < verify.sh | grep PASS` makes $? the status
+#     of grep, not of verify.sh. Redirect to a file instead:
+#         ssh rpi4b 'sh -s' < scripts/verify.sh > out.txt 2>&1; echo $?
+#   * /etc/banner is printed by /etc/profile to **stderr** on login. So
+#     `ssh ... 2>/dev/null` silently drops it, while `2>&1` mixes it into
+#     the result. That is why the summary below is prefixed with a fixed
+#     marker -- machine parsing should match "VERIFY_RESULT" and ignore
+#     everything before it.
+#   * The board's DHCP address moves (seen: .35 -> .60). Never hard-code it;
+#     resolve by MAC prefix DE-A6-32, NOT DC-A6-32 (that one is eth0).
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -276,12 +287,27 @@ fi
 
 TOTAL_FAIL=$((FAIL_G1 + FAIL_OTHER))
 echo
-echo "=== Summary: $PASS pass, $TOTAL_FAIL fail, $WARN warn ==="
+# The VERIFY_RESULT marker exists so that a caller capturing this output
+# together with /etc/banner (which goes to stderr on login) can still find
+# the machine-readable part: everything before this marker is noise.
+echo "VERIFY_RESULT_BEGIN"
+echo "--- Summary: $PASS pass, $TOTAL_FAIL fail, $WARN warn ---"
 if [ "$FAIL_G1" -gt 0 ]; then
 	echo "Group 1 (remote channel): FAIL  <-- do NOT tag fw-stable"
 else
 	echo "Group 1 (remote channel): PASS"
 fi
+
+# Echo the facts a reviewer needs to write the tag message, so the tag is
+# never created from memory. These are informational only.
+if [ -f /etc/firmware-version ]; then
+	echo "provenance: $(tr '\n' ' ' < /etc/firmware-version)"
+else
+	echo "provenance: NONE (image not traceable to a commit)"
+fi
+echo "board_ip: $(ip -4 addr show phy0-sta0 2>/dev/null | awk '/inet /{print $2; exit}')"
+echo "uptime: $(uptime | sed 's/^ *//')"
+echo "VERIFY_RESULT_END"
 
 if [ "$FAIL_G1" -gt 0 ]; then
 	echo "Exit code: 1"

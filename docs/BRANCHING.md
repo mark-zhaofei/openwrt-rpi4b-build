@@ -105,12 +105,51 @@ cat /etc/firmware-version
 
 ## 上板验证
 
+**推荐用包装脚本**，因为它解决了一个高频坑：板子的地址走 WiFi DHCP，
+已经实测漂移过一次（`.35` → `.60`）。写死在 `~/.ssh/config` 里的 IP 会让
+「板子是好的」变成「我连不上板子」。
+
 ```sh
-# 在 PC 侧，先单独确认 SSH 可达（脚本内部无法自检这一项）
+# 自动发现板子地址，然后跑 verify.sh（推荐）
+sh scripts/verify-remote.sh
+
+# 已知地址时直接指定
+sh scripts/verify-remote.sh 192.168.137.60
+
+# 把报告留住，方便贴进 tag 说明
+KEEP_REPORT=verify-2026-12-07.txt sh scripts/verify-remote.sh
+```
+
+地址发现顺序：ARP 表按 **STA MAC 前缀 `DE-A6-32`** 匹配 → `~/.ssh/config`
+里的 `rpi4b` 别名 → ping 扫 `192.168.137.0/24` 后重新查 ARP 表。
+
+> **MAC 前缀必须是 `DE-A6-32`，不是 `DC-A6-32`。** 后者是 eth0。板子如果
+> 只走 WiFi 启动，ARP 表里根本没有 `DC-A6-32` 的条目 —— 照着 banner 旧提示
+> 搜过一次，白花时间。这个坑已经写进 `/etc/banner` 和 `verify.sh` 文件头。
+
+**手工方式**（调试脚本本身时用）：
+
+```sh
+# 先确认 SSH 可达（脚本内部无法自检这一项）
 ssh -o BatchMode=yes -o ConnectTimeout=8 rpi4b true && echo "SSH OK"
 
-# 再把验证脚本送进去执行
-ssh rpi4b 'sh -s' < scripts/verify.sh
+# 再送进去执行。注意必须重定向到文件，不能接管道：
+#   ssh rpi4b 'sh -s' < scripts/verify.sh | grep PASS
+# 上面这种写法 $? 拿到的是 grep 的退出码，FAIL 会被静默吞掉。
+ssh rpi4b 'sh -s' < scripts/verify.sh > out.txt 2>&1; echo $?
+```
+
+**解析输出**：登录时 `/etc/profile` 会把 `/etc/banner` 打到 **stderr**，
+`2>&1` 之后会混进结果。脚本因此用固定标记包住汇总段，机器解析只认这一段：
+
+```
+VERIFY_RESULT_BEGIN
+--- Summary: 16 pass, 1 fail, 0 warn ---
+Group 1 (remote channel): PASS
+provenance: NONE (image not traceable to a commit)
+board_ip: 192.168.137.60/24
+uptime: ...
+VERIFY_RESULT_END
 ```
 
 退出码含义：
@@ -118,9 +157,24 @@ ssh rpi4b 'sh -s' < scripts/verify.sh
 | 退出码 | 含义 | 可否打 stable |
 | --- | --- | --- |
 | 0 | 全部通过 | 可以 |
-| 1 | **远程通道（第 1 组）失败** | **绝对不可以**，刷进去等于变砖 |
+| 1 | **远程通道（第 1 组）失败**，或板子根本连不上 | **绝对不可以**，刷进去等于变砖 |
 | 2 | 仅非远程组失败 | 不可以，最多打 rc |
 | 3 | 全部通过但有 WARN | 可以，WARN 记进 tag 说明 |
+
+## 当前基线（2026-12-07 实测）
+
+在刷了 run 32 之前那版固件的板子上跑 `verify.sh`：
+
+```
+16 pass, 1 fail, 0 warn   ->  exit 2
+唯一 FAIL: 6.2 firmware-version  (/etc/firmware-version missing)
+```
+
+这个 FAIL 是**预期的**：改动 3（构建时注入 `/etc/firmware-version`）还没落地。
+它同时说明了这个检查项的价值 —— 现在手上的固件确实无法溯源到某个 commit。
+
+新固件刷上去且改动 3 生效后，这一项应转为 PASS，整体退出码变为 **0 或 3**，
+那时才可以打第一个 `fw-stable-v24.10.8-1`。
 
 ## 不该被 verify.sh 卡住的东西
 
