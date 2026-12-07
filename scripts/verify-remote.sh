@@ -32,6 +32,12 @@ POOL="192.168.137"
 # arp_lookup IP -> prints "IP MAC" from the local ARP cache, or nothing.
 # `arp -a` output is localised (Chinese Windows prints a header line), so
 # match on the address + MAC pattern rather than on column positions.
+#
+# Note the MAC is reduced to bare lowercase hex here. Any prefix comparison
+# against $MAC_PREFIX must therefore be ANCHORED ("^dea632"), not a plain
+# regex match: `$2 ~ "ffffff"` would match the broadcast entry
+# (192.168.137.255 / ffffffffffff) and could hand the caller the wrong host.
+# This was a real bug in the first version.
 arp_entries() {
 	arp -a 2>/dev/null | tr -d '\r' \
 		| grep -oE "$POOL\.[0-9]+[[:space:]]+[0-9a-fA-F:-]{11,17}" \
@@ -48,7 +54,7 @@ if [ $# -ge 1 ] && [ -n "$1" ]; then
 	HOW="argument"
 else
 	# 1. ARP cache by STA MAC prefix (fastest, no traffic)
-	hit=$(arp_entries | awk -v p="$MAC_PREFIX" '$2 ~ p {print $1; exit}')
+	hit=$(arp_entries | awk -v p="$MAC_PREFIX" '$2 ~ "^" p {print $1; exit}')
 	if [ -n "$hit" ]; then
 		BOARD_IP="$hit"
 		HOW="arp ($MAC_PREFIX)"
@@ -73,7 +79,7 @@ else
 		done
 		wait
 		sleep 1
-		hit=$(arp_entries | awk -v p="$MAC_PREFIX" '$2 ~ p {print $1; exit}')
+		hit=$(arp_entries | awk -v p="$MAC_PREFIX" '$2 ~ "^" p {print $1; exit}')
 		[ -n "$hit" ] && { BOARD_IP="$hit"; HOW="ping sweep + arp"; }
 	fi
 fi
