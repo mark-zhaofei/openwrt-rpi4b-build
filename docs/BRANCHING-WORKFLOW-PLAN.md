@@ -272,14 +272,26 @@ name: Build OpenWRT · RPi 4B · ${{ github.ref_name }}   # ❌ 无效
 
 ## 落地顺序（每步可独立回退）
 
-| 步骤 | 内容 | 验证方式 |
-| --- | --- | --- |
-| 0 | 等 run 33 出包并刷板，`verify.sh` 拿到基线 | 当前基线未知，先拿到再动 workflow |
-| 1 | 建 dev 分支，推空提交触发一次构建 | Actions 里同时出现 main 与 dev 两个 run |
-| 2 | 改改动 2（Release 触发 bug） | 打一个 `fw-rc-*` 测 tag，确认自动建 Release |
-| 3 | 改改动 3（firmware-version） | 构建后刷板，`cat /etc/firmware-version`，再跑 verify.sh |
-| 4 | 改改动 4、5（保留期、run-name） | 观察 dev 产物保留期与 run 标题 |
-| 5 | 文档定稿，打第一个 `fw-stable-v24.10.8-1` | verify.sh 退出码 0/3 |
+| 步骤 | 内容 | 验证方式 | 状态 |
+| --- | --- | --- | --- |
+| 0 | 等 run 33 出包并刷板，`verify.sh` 拿到基线 | 当前基线未知，先拿到再动 workflow | **已完成** |
+| 1 | 建 dev 分支，推空提交触发一次构建 | Actions 里同时出现 main 与 dev 两个 run | 待做 |
+| 2 | 改改动 2（Release 触发 bug） | 打一个 `fw-rc-*` 测 tag，确认自动建 Release | 待做 |
+| 3 | 改改动 3（firmware-version） | 构建后刷板，`cat /etc/firmware-version`，再跑 verify.sh | 待做 |
+| 4 | 改改动 4、5（保留期、run-name） | 观察 dev 产物保留期与 run 标题 | 待做 |
+| 5 | 文档定稿，打第一个 `fw-stable-v24.10.8-1` | verify.sh 退出码 0/3 | 待做 |
+
+### 第 0 步的结论（2026-12-07 实测）
+
+run 33（`PARTSIZE=512` 第一版）已出包并刷板，基线拿到：
+
+```
+16 pass, 1 fail, 0 warn  ->  exit 2
+唯一 FAIL: 6.2 firmware-version（预期，改动 3 未落地）
+```
+
+PARTSIZE 的实证：`mmcblk0p2` 从 212992 扇区变 1048576，`/overlay` 从 80.1 M
+变 413.7 M。详见 `docs/PARTITION.md`。
 
 **为什么第 0 步必须是「先拿基线」**：现在连「当前 main 能出包吗」都还没有
 实证。如果在未知基线上叠加 workflow 改动，出问题时无法区分是基线本来就坏、
@@ -289,6 +301,31 @@ name: Build OpenWRT · RPi 4B · ${{ github.ref_name }}   # ❌ 无效
 混在一次提交里出问题时无法定位是哪处导致的。
 
 **每步都推 `main` 的意义**：`paths` 只认 `config/**`、`files/**` 和
-workflow 自身，所以纯 `docs/**` 提交不会触发构建（也不会顶掉在跑的 run）。
-改 workflow 会触发一次完整构建 —— 这正合适，因为 workflow 改动只能在
-真实构建里验证。
+workflow 自身，所以纯 `docs/**` 与 `scripts/**` 提交不会触发构建。
+
+### ⚠️ 实测：`cancel-in-progress` 是真的会杀掉在跑的 run
+
+上面这句"不会顶掉在跑的 run"只对 `docs/**` 和 `scripts/**` 成立。
+**`files/**` 和 `config/**` 会顶掉**，而且证据很硬：
+
+```
+推送 52f9b521 (config+files)  -> run 34 开始
+推送 d870bb70 (files/banner)  -> run 35 排队，run 34 被杀
+```
+
+run 34 的 job 明细里，`10. Build firmware` 的 conclusion 是 **cancelled**，
+之后 12/13（Collect/Upload artifacts）全是 skipped —— 也就是说跑了 6 分钟、
+刚进入编译就被掐断，白烧一次。
+
+两个容易误判的现象：
+
+1. **API 的 `status` 字段滞后**。run 34 的 job 已经 `cancelled` 了，顶层
+   `status` 还显示 `in_progress` 好几分钟。判断是否真被杀，要看
+   `runs/{id}/jobs` 里 step 的 `conclusion`，不要信顶层 `status`。
+2. **被杀不等于不用重跑**。后续那个 run（这里是 run 35）会带着完整历史提交
+   重新构建，所以产物不会缺东西，但**时间成本**已经付了。
+
+**操作纪律**：改 `config/**` 或 `files/**` 之前，先把所有要改的文件改完、
+一起提交；不要改一个推一个。本次就犯了这条 —— 先推了三个文件（触发 run 34），
+修正 banner 空行时又推一次（触发 run 35 并杀掉 run 34）。正确做法是
+把 banner 空行修正合并进 `52f9b521`。
