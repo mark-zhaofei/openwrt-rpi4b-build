@@ -194,6 +194,14 @@ PASS」。这在本改动落地后是合理的 —— 分支构建时 `tag=none`
   with:
     # 产物名带 ref + run_number：否则 dev 与 main 的产物同名，下载时分不清
     # 是哪个分支、第几次跑的。
+    #
+    # 这不是理论担忧，是当前仓库的实际状态。2026-12-07 查 artifacts 列表：
+    #   5 份成功产物全部叫 openwrt-rpi4b-v24.10.8（93.8MB/75.5MB 混杂），
+    #   分别属于 run 47515942594 / 47503827821 / 47493056892 / 47486679070 /
+    #   47476627092，head 分别是 d71162b9 / 1ff6b16b / a7ee6a0a / f7e72d97 /
+    #   82fc34d7 —— 光看名字完全不知道哪份是哪次构建的。
+    # GitHub 按 run 隔离产物，所以没有互相覆盖；但"从列表里挑对的包"这件事
+    # 现在做不到，只能逐份点进去看 run 号。
     name: openwrt-rpi4b-${{ github.ref_name }}-${{ github.run_number }}
     path: artifacts/*
     if-no-files-found: error
