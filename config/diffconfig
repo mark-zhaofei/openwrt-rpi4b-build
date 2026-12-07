@@ -39,6 +39,47 @@ CONFIG_PACKAGE_screen=y
 CONFIG_PACKAGE_coreutils-nohup=y
 CONFIG_PACKAGE_minidlna=y
 
+# ---- Hardware inspection / SoC debugging baseline --------------------
+# BusyBox 缺失的设备枚举与性能工具：lspci/lsusb/ethtool/iostat/mpstat。
+# pciutils 需要 libpci+pciids，usbutils 需要 libusb-1.0-0+libudev+usbids，
+# ethtool 依赖 libc，sysstat 依赖 xz-utils。约 +700KB，overlay 足够。
+CONFIG_PACKAGE_pciutils=y
+CONFIG_PACKAGE_libpci=y
+CONFIG_PACKAGE_pciids=y
+CONFIG_PACKAGE_usbutils=y
+CONFIG_PACKAGE_libusb-1.0-0=y
+CONFIG_PACKAGE_libudev-zero=y
+CONFIG_PACKAGE_usbids=y
+CONFIG_PACKAGE_ethtool=y
+CONFIG_PACKAGE_sysstat=y
+CONFIG_PACKAGE_xz-utils=y
+
+# ---- I2C / SPI / SD bus debugging (RPi 板级接口) ---------------------
+CONFIG_PACKAGE_i2c-tools=y
+CONFIG_PACKAGE_mmc-utils=y
+
+# ---- REPLACE busybox applets with real procps ------------------------
+# busybox 的 top 只有全局 CPU 一行（无 per-CPU 视图，-1 直接 applet not found）。
+# procps-ng-top 是 procps-ng 的子包，装了才会把 /usr/bin/top 换成真 top。
+# ps/pgrep/pkill/lsof 类同理：busybox applet 交给 procps 版本。
+CONFIG_PACKAGE_procps-ng=y
+CONFIG_PACKAGE_procps-ng-top=y
+CONFIG_PACKAGE_procps-ng-pgrep=y
+CONFIG_PACKAGE_procps-ng-ps=y
+
+# ---- Busybox top: per-CPU view ---------------------------------------
+# 已实测：procps-ng-top 装的真正 top（/usr/libexec/top-procps-ng）能正常按核
+# 显示，所以这里【不再打开 CONFIG_BUSYBOX_CUSTOM】。
+#
+# 原因很重要：BUSYBOX_CUSTOM=y 会让种子配置整体接管 busybox 的 applet 选择，
+# 未显式写出的 applet 会退回 Config-defaults 的默认值。实测这块板子上
+# udhcpc 和 ip 都是 busybox applet（没有 ip-full、没有独立 udhcpc 包），
+# 一旦 applet 选择被整体接管，很容易把它们裁掉 —— 而 udhcpc 正是 WiFi STA
+# 从上游热点取 DHCP 地址的组件，丢了她板子就上不了网；WiFi STA 又是这块板子
+# 唯一的远程通道，等于把自己锁在门外。为 top 的观感冒这个险不值得。
+#
+# per-CPU 视图完全由上面已选的 procps-ng-top 提供，见下方表格里的实测输出。
+
 # ---- Geek/Fun stack: Docker ------------------------------------------
 # NOTE: docker data-root must point to external USB storage (/overlay is tiny).
 CONFIG_PACKAGE_docker=y

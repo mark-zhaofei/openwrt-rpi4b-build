@@ -33,6 +33,59 @@ ip -br addr
 lsusb; lspci 2>/dev/null
 ```
 
+## 2.1 基线工具链：BusyBox 缺什么、怎么补
+
+OpenWRT 自带的 BusyBox 是按「小」编译的，很多嵌入式调试必需的命令**不存在**或**被阉割**。
+下列工具已编进 `config/diffconfig`，开箱即可用（无需 opkg）。
+
+| 命令 | BusyBox 现状 | 基线做法 | 用途 |
+| --- | --- | --- | --- |
+| `top` | 只有一行全局 CPU，`-1` 报 `applet not found`，无 per-CPU 视图 | `procps-ng-top` 覆盖 `/usr/bin/top` | 看 4 核各自负载 |
+| `lspci` | 没有 | `pciutils` + `libpci` + `pciids` | BCM2711 PCIe 桥、VL805 USB 控制器 |
+| `lsusb` | 没有 | `usbutils` + `libusb-1.0-0` + `usbids` | USB 设备枚举（含厂商/型号名） |
+| `ethtool` | 没有 | `ethtool` | 网卡驱动、链路速率、双工、协商 |
+| `iostat` / `mpstat` | 没有 | `sysstat` | IO / 分核 CPU 统计 |
+| `i2cdetect` | 没有 | `i2c-tools` | BSC/I2C 总线扫描（接传感器、EEPROM） |
+| `mmc` | 没有 | `mmc-utils` | SD 卡寿命、分区、extcsd 读写 |
+
+实测输出（RPi 4B / 24.10.8）：
+
+```
+$ lspci
+00:00.0 PCI bridge: Broadcom BCM2711 PCIe Bridge (rev 10)
+01:00.0 USB controller: VIA Technologies VL805/806 xHCI USB 3.0 Controller (rev 01)
+
+$ lsusb
+Bus 001 Device 002: ID 2109:3431 VIA Labs, Inc. Hub
+Bus 002 Device 001: ID 1d6b:0003 Linux Foundation 3.0 root hub
+
+$ top -b -n1 -1        # 真 procps top，per-CPU 视图
+%Cpu0  :   1.0 us,  0.0 sy, 99.0 id
+%Cpu1  :   0.0 us,  0.0 sy,100.0 id
+...
+```
+
+### 为什么不用 busybox 的 SMP 开关（一条踩过的坑）
+
+busybox 的 `FEATURE_TOP_SMP_CPU` 在 OpenWRT 的 `Config-defaults.in` 里默认是 **n**，
+看起来只要在种子配置里打开它就能让 busybox top 支持按核显示。**不要这么做。**
+
+`CONFIG_BUSYBOX_CUSTOM=y` 会让种子配置**整体接管** busybox 的 applet 选择：
+未显式写出的 applet 会退回 `Config-defaults` 的默认值。而 RPi 4B 这版固件里
+`udhcpc` 和 `ip` **都是 busybox applet**（实测板上没有 `ip-full`、没有独立
+`udhcpc` 包），一旦 applet 选择被整体接管，很容易把它们裁掉 ——
+`udhcpc` 正是 WiFi STA 从上游热点取 DHCP 地址的组件，丢了她板子就上不了网，
+而 WiFi STA 又是这块板子**唯一的远程通道**，等于自锁在门外。
+
+所以基线选择：**不开 `BUSYBOX_CUSTOM`**，per-CPU 视图交给 `procps-ng-top` 提供。
+CI 里新增了 `WiFi STA guard` 步骤，会校验 busybox / wpad-basic-mbedtls /
+kmod-brcmfmac / iw / iwinfo 五个包和三个无线配置文件都在，缺任何一个直接中止构建，
+避免"刷完机才发现连不上"。
+
+> 注意：`procps-ng` 主包只装库（`libproc2.so`），**不含任何命令**。
+> `top`/`ps`/`pgrep` 各自是独立子包（`procps-ng-top` 等），必须单独选，
+> 否则装了主包 `top` 还是 busybox 的。这是最容易踩的坑。
+
 ## 3. SSH / Web 终端登录
 
 板子开机后电脑连 WiFi `OpenWRT-RPi4B`（密码 `12345678`），然后任选：
