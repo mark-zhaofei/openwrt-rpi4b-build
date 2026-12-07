@@ -19,13 +19,29 @@ CONFIG_TARGET_IMAGES_GZIP=y
 #   23.98% of uncompressed filesystem size (411144.75 Kbytes)   <- rootfs is 401 MiB
 #
 # i.e. the squashfs fits (96 MB compressed) but the ext4 rootfs partition
-# cannot hold the 401 MiB of uncompressed content. run 32 died here after
-# 124 minutes, with every package already built successfully.
+# cannot hold the 401 MiB of uncompressed content. run 32 died here, in the
+# `Build firmware` step, after 75.7 minutes -- with every package already
+# built successfully. (Do not quote "124 minutes" here: that was the wall
+# clock of the external watcher, not the build step.)
 #
-# Docker + NAS stack (samba4/aria2) + the debug toolchain are what pushed
-# rootfs past 104 MiB. 512 MiB leaves ~25% headroom and costs nothing at
-# runtime: this only sizes the partition inside the image file, it does not
-# reserve space on the SD card.
+# Proof that this knob is the right fix, from run 32's own log -- the -l
+# argument of make_ext4fs IS this symbol:
+#     make_ext4fs -L rootfs -l 109051904 -b 4096 ... root.ext4
+#                             ^^^^^^^^^^^ 109051904 = 104 MiB
+#
+# Sizing, using run 32's real numbers (uncompressed rootfs = 401.5 MiB):
+#     104 MiB -> 109051904 bytes -> -297.5 MiB headroom -> fails (run 32)
+#     256 MiB -> 268435456 bytes -> -145.5 MiB headroom -> STILL fails
+#     512 MiB -> 536870912 bytes -> +110.5 MiB headroom -> fits (~27% spare)
+# 256 looks like "more than double" but is still short; use 512.
+#
+# Image size is not a concern: p2 = KERNEL_PARTSIZE(64) + ROOTFS_PARTSIZE(512)
+# = 576 MiB, against a 32 GB card.
+#
+# Side effect worth knowing: p2 going 104 -> 512 also grows /overlay from
+# 80 MB to roughly 400 MB. /overlay is not a separate partition -- it is a
+# loop-mounted region *inside* p2, sharing that 104 MB with the squashfs, so
+# it grows by the difference, not to 512. See docs/PARTITION.md.
 #
 # If a future build fails with "failed to allocate ... blocks, out of space?",
 # raise this value instead of removing packages.

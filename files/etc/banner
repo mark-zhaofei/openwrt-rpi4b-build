@@ -1,3 +1,4 @@
+
   ___                   ___  __  __
  / _ \ _ __   ___ _ __ / _ \|  \/  |
 | | | | '_ \ / _ \'_ \| | | | |\/| |
@@ -14,15 +15,26 @@
               uci set wireless.default_radio0.disabled='0'
               uci commit wireless && wifi reload
   LAN    : 192.168.1.1  (eth0, DHCP server on)
-  SSH    : ssh root@<board-ip>   port 22  (key or password "openwrt")
+  SSH    : ssh root@<board-ip>   port 22  (root password is EMPTY by design)
   Web CLI: http://<board-ip>:7681  (ttyd, adb-shell equivalent)
   LuCI   : http://<board-ip>
   Gdb    : gdbserver 0.0.0.0:1234
   Serial : GPIO14/15 (ttyS0) 115200 8N1  [rescue]
 
-  Find board IP: router client list, or from a PC on the same WiFi:
-                 arp -a | findstr DC-A6-32   (Windows)
-                 arp -a | grep -i DC-A6-32   (Linux/macOS)
+  Find board IP on the upstream WiFi:
+    The board's WiFi (STA) MAC prefix is DE-A6-32, NOT DC-A6-32.
+    DC-A6-32 is eth0 -- searching for it after a WiFi-only boot finds
+    nothing and costs real debugging time.
+    Windows: arp -a | findstr DE-A6-32
+    Linux  : arp -a | grep -i DE-A6-32
+    Router : look for hostname "OpenWrt" in the client list
+    Rescue : serial console GPIO14/15 (ttyS0) 115200 8N1
 
-  CHANGE THE ROOT PASSWORD AFTER FIRST LOGIN!
+    If the address keeps changing, pin it -- add to the wireless.wifista
+    section of /etc/config/wireless:
+        option macaddr 'de:a6:32:92:33:7f'
+
+  ROOT PASSWORD IS EMPTY BY DESIGN (debug build) -- run `passwd` if you need
+  one. Do not expose this board to an untrusted network while it is empty.
   Repo   : mark-zhaofei/openwrt-rpi4b-build
+

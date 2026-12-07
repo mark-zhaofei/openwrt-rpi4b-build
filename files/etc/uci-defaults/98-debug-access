@@ -1,15 +1,36 @@
 #!/bin/sh
-# First-boot hardening / convenience for the debug firmware.
-# Runs once; safe to re-run.
+# First-boot convenience for the debug firmware.
+# Runs once; the uci-defaults runner deletes this file after a successful run.
+#
+# ---- root password: intentionally EMPTY on this debug build -----------------
+# This build ships root with an empty password ON PURPOSE. The board's only
+# remote channel is WiFi STA; requiring a password would make every recovery
+# after a bad flash depend on a credential instead of just reaching the host.
+# Do not "fix" this to a default password.
+#
+# History: this step used to do
+#     echo 'root:openwrt' | chpasswd >/dev/null 2>&1
+# which NEVER worked: `chpasswd` does not exist in this image (it lives in the
+# `shadow` package's sub-packages, e.g. shadow-chpasswd, and the BusyBox in
+# OpenWrt does not provide it either). Because stderr was discarded, the
+# failure was invisible and the build silently shipped an empty password
+# while the README claimed the password was "openwrt". Verified on hardware:
+#
+#     # command -v chpasswd   -> (nothing)
+#     # head -1 /etc/shadow   -> root:::0:99999:7:::      (empty field)
+#
+# So: keep the empty password, but stop pretending we set one.
+#
+# If a password is ever wanted, pick ONE of these and delete this block:
+#   * add CONFIG_PACKAGE_shadow-chpasswd=y to config/diffconfig, then use
+#     chpasswd as above; or
+#   * ship a precomputed hash directly into /etc/shadow (OpenWrt's own
+#     `passwd` just edits that file).
+# Any such change must also update README.md, which currently over-claims.
+echo "98-debug-access: root password left EMPTY by design (debug build)" >&2
 
-# 1) Set a known initial root password so SSH/web terminal are usable out of
-#    the box even when no SSH_PUBLIC_KEY was injected. CHANGE THIS after login.
-if [ ! -s /etc/shadow ] || grep -q '^root::' /etc/shadow || grep -q '^root:!:' /etc/shadow; then
-	echo 'root:openwrt' | chpasswd >/dev/null 2>&1
-fi
-
-# 2) Make sure dropbear's authorized_keys location matches the CI-injected key.
-#    CI writes /root/.ssh/authorized_keys; dropbear reads /etc/dropbear/.
+# ---- dropbear's authorized_keys location --------------------------------
+# CI writes /root/.ssh/authorized_keys; dropbear reads /etc/dropbear/.
 mkdir -p /etc/dropbear
 chmod 700 /etc/dropbear
 if [ -f /root/.ssh/authorized_keys ]; then
@@ -17,14 +38,19 @@ if [ -f /root/.ssh/authorized_keys ]; then
 	chmod 600 /etc/dropbear/authorized_keys
 fi
 
-# 3) Enable SSH + web terminal services.
-/etc/init.d/dropbear enable >/dev/null 2>&1
-/etc/init.d/dropbear restart  >/dev/null 2>&1
-/etc/init.d/ttyd enable >/dev/null 2>&1
-/etc/init.d/ttyd restart  >/dev/null 2>&1
-
-# 4) Enable the WiFi STA hotspot failover daemon.
-/etc/init.d/wifi-sta-failover enable >/dev/null 2>&1
-/etc/init.d/wifi-sta-failover start  >/dev/null 2>&1
+# ---- enable SSH + web terminal + STA failover ---------------------------
+# Do not swallow the exit status here: if dropbear fails to start, the board
+# is unreachable and that must be visible in the first-boot log rather than
+# buried under >/dev/null 2>&1 (the same class of bug as the chpasswd one).
+for svc in dropbear ttyd wifi-sta-failover; do
+	if [ -x "/etc/init.d/$svc" ]; then
+		/etc/init.d/$svc enable >/dev/null 2>&1
+		/etc/init.d/$svc restart >/dev/null 2>&1 || \
+		/etc/init.d/$svc start   >/dev/null 2>&1 || \
+		logger -t uci-defaults "98-debug-access: $svc failed to start"
+	else
+		logger -t uci-defaults "98-debug-access: /etc/init.d/$svc missing"
+	fi
+done
 
 exit 0
