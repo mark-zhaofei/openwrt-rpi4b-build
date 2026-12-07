@@ -259,7 +259,82 @@ htdocs/luci-static/resources/fileassistant/link-icon.png
 排查包冲突的可靠做法：用一次 `git/trees/<branch>?recursive=1` 拉整仓文件清单，
 比逐包调 API 稳（逐包查容易被限流 403，误报成"包不存在"）。
 
-### 9.6 不影响 WiFi
+### 9.6 判定「包 A 是包 B 的子集」的具体做法
+
+文件冲突的根源常常不是打架的两个包"都坏"，而是**其中一个把另一个整个包含进来了**。
+kenzok8 源这种聚合仓尤其常见（`luci-app-advanced` 就内建了 fileassistant）。
+
+判定步骤（三步，全部用命令，别靠猜）：
+
+**第一步：把包源码路径映射成安装目标路径。** LuCI 包目录有固定映射规则：
+
+| 源码目录 | 安装到 |
+| --- | --- |
+| `htdocs/` | `www/` |
+| `luasrc/` | `usr/lib/lua/luci/` |
+| `root/` | `/`（去掉 `root/` 前缀） |
+| `po/`、`LICENSE`、`README*`、`tests/` | 不进包，忽略 |
+
+**第二步：一次拉整仓文件清单**（不要逐包调 API，会被限流 403 误报成"包不存在"）：
+
+```bash
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "https://api.github.com/repos/<owner>/<repo>/git/trees/<branch>?recursive=1"
+```
+
+**第三步：按映射后的目标路径做交集**，交集非空的包组合必然在 opkg 阶段撞车：
+
+```python
+import collections
+owner = collections.defaultdict(list)
+for pkg in candidates:                 # 例如 6 个 kenzok8 包
+    for f in files_of(pkg):
+        t = to_target(pkg, f)          # 按上表映射
+        if t: owner[t].append(pkg)
+for target, pkgs in owner.items():
+    if len(pkgs) > 1:
+        print("CLASH", target, "<=", pkgs)
+```
+
+本次实测结果：6 个 kenzok8 包（advanced / eqos / guest-wifi / adguardhome /
+smartdns / argon-config）共 **82 个目标路径，零重叠**；唯一的冲突就是
+fileassistant 与 advanced 那 7 个文件。做完这一步才能确信"摘掉一个就够了"，
+否则修完一个还会有下一个。
+
+### 9.7 配置与校验清单必须双向一致（否则被自己的守卫拦下）
+
+CI 的 `Package sanity check` 是"校验清单 ⊆ 实际选中"的守卫。它的反面同样致命：
+**校验清单里要求、但配置里没选中 → 构建在 `Generate .config` 阶段直接 abort。**
+
+一次真实翻车：commit message 写了"恢复 samba4 两行"，实际只改了 `build.yml`
+的校验清单，`config/diffconfig` 里的 samba4 还是注释状态，于是：
+
+```
+##[error]Package 'samba4-server' was NOT selected - build will miss it
+##[error]Package 'luci-app-samba4' was NOT selected - build will miss it
+Missing required packages: 2
+Aborting: required packages missing from .config
+```
+
+守卫没错，错在改动不完整。**推任何配置改动前，脚本化跑一遍双向断言：**
+
+```python
+sel = 从 config 抽 ^CONFIG_PACKAGE_X=y          # 实际选中集
+req = 从 build.yml 的 for pkg in ...; do 抽      # 校验清单
+assert not (req - sel), f"校验要求但配置没有: {sorted(req-sel)}"
+```
+
+两个容易踩的坑：
+
+- **抽校验清单要按行定位**：找"同时含 `for pkg in` 和 `dropbear`"的那一行再向后拼接续行。
+  用全文正则会误匹配到前面 `EXTRA_PACKAGES` 那个循环，只得到一个 `$EXTRA_PACKAGES`，结论完全错。
+- **判断包是否生效要用行首严格匹配**：`'CONFIG_PACKAGE_x=y' in text` 会被注释行
+  `# CONFIG_PACKAGE_x=y` 命中，产生假的 FAIL。写成 `line.strip().startswith('CONFIG_PACKAGE_x=y')`。
+
+推送后还要**从远端 contents API 重新拉回文件再跑一遍**，不能只信本地副本 ——
+本地改对了但推错版本的情况真实发生过。
+
+### 9.8 不影响 WiFi
 
 上述改动逐 blob 校验，`files/etc/wifi-sta.conf`、`files/etc/uci-defaults/99-wifi-apsta`、
 `files/etc/init.d/wifi-sta-failover`、`files/usr/sbin/wifi-sta-failover`、`docs/WIFI.md`
