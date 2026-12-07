@@ -106,19 +106,25 @@ cat /etc/firmware-version
 ## 上板验证
 
 **推荐用包装脚本**，因为它解决了一个高频坑：板子的地址走 WiFi DHCP，
-已经实测漂移过一次（`.35` → `.60`）。写死在 `~/.ssh/config` 里的 IP 会让
-「板子是好的」变成「我连不上板子」。
+已经实测漂移过两次（`.35` → `.60` → `.135`，最后一次是 sysupgrade 重写
+分区表导致的）。写死在 `~/.ssh/config` 里的 IP 会让「板子是好的」变成
+「我连不上板子」。
 
 ```sh
 # 自动发现板子地址，然后跑 verify.sh（推荐）
 sh scripts/verify-remote.sh
 
-# 已知地址时直接指定
-sh scripts/verify-remote.sh 192.168.137.60
+# 已知地址时直接指定（脚本接受任意 IP 作为第一个参数）
+sh scripts/verify-remote.sh 192.168.137.135
 
 # 把报告留住，方便贴进 tag 说明
+KEEP_REPORT=1 sh scripts/verify-remote.sh          # 存到 reports/verify-<时间戳>.txt
 KEEP_REPORT=verify-2026-12-07.txt sh scripts/verify-remote.sh
 ```
+
+> `KEEP_REPORT=1` 以前会被当成文件名，在当前目录写出一个名叫 `1` 的文件，
+> 而脚本照样打印 "report saved to 1"，看起来像输出被截断。现在 `1`/`true`/
+> `yes`/`on` 都被识别为「存到 `reports/`」，其他值才当显式路径。
 
 地址发现顺序：ARP 表按 **STA MAC 前缀 `DE-A6-32`** 匹配 → `~/.ssh/config`
 里的 `rpi4b` 别名 → ping 扫 `192.168.137.0/24` 后重新查 ARP 表。
@@ -147,7 +153,7 @@ VERIFY_RESULT_BEGIN
 --- Summary: 16 pass, 1 fail, 0 warn ---
 Group 1 (remote channel): PASS
 provenance: NONE (image not traceable to a commit)
-board_ip: 192.168.137.60/24
+board_ip: 192.168.137.135/24
 uptime: ...
 VERIFY_RESULT_END
 ```
@@ -161,20 +167,34 @@ VERIFY_RESULT_END
 | 2 | 仅非远程组失败 | 不可以，最多打 rc |
 | 3 | 全部通过但有 WARN | 可以，WARN 记进 tag 说明 |
 
-## 当前基线（2026-12-07 实测）
+## 当前基线（2026-12-07 实测，run 33 固件已刷板）
 
-在刷了 run 32 之前那版固件的板子上跑 `verify.sh`：
+在刷了 **run 33 产物**（`config/diffconfig` 含 `PARTSIZE=512`）的板子上跑
+`verify.sh`，板子地址 `.135`：
 
 ```
 16 pass, 1 fail, 0 warn   ->  exit 2
 唯一 FAIL: 6.2 firmware-version  (/etc/firmware-version missing)
 ```
 
+同一次刷机顺带验证了 PARTSIZE：
+
+| 项 | 刷前 | 刷后 |
+| --- | --- | --- |
+| `mmcblk0p2/size` | 212992（104 MiB） | **1048576（512 MiB）** |
+| `/overlay` 总量 | 80.1 M | **413.7 M** |
+| `/overlay` 可用 | 59.7 M | **356.7 M** |
+
 这个 FAIL 是**预期的**：改动 3（构建时注入 `/etc/firmware-version`）还没落地。
 它同时说明了这个检查项的价值 —— 现在手上的固件确实无法溯源到某个 commit。
 
 新固件刷上去且改动 3 生效后，这一项应转为 PASS，整体退出码变为 **0 或 3**，
 那时才可以打第一个 `fw-stable-v24.10.8-1`。
+
+> 注意：run 33 的构建产物里**没有**新版 banner 和修好的 `98-debug-access`，
+> 因为 `files/**` 的三个文件在 run 33 之后才推送（commit `52f9b521`，
+> 触发 run 34）。所以刷 run 33 之后，板上 banner 仍然写着 `DC-A6-32` 和
+> `password "openwrt"`，这是旧镜像的正常现象，不是刷机失败。
 
 ## 不该被 verify.sh 卡住的东西
 
