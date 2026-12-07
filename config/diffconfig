@@ -8,6 +8,29 @@ CONFIG_TARGET_bcm27xx_bcm2711=y
 CONFIG_TARGET_DEVICE_bcm27xx_bcm2711_DEVICE_rpi-4=y
 CONFIG_TARGET_IMAGES_GZIP=y
 
+# ---- Root filesystem partition size ----------------------------------
+# Upstream default is 104 MiB (config/Config-images.in: `default 104`),
+# which is far too small for this package set and breaks the build at
+# IMAGE GENERATION, not at package compilation:
+#
+#   error: ext4_allocate_best_fit_partial: failed to allocate 1603 blocks, out of space?
+#   Creating filesystem with parameters:
+#       Size: 109051904                      <- exactly 104 MiB
+#   23.98% of uncompressed filesystem size (411144.75 Kbytes)   <- rootfs is 401 MiB
+#
+# i.e. the squashfs fits (96 MB compressed) but the ext4 rootfs partition
+# cannot hold the 401 MiB of uncompressed content. run 32 died here after
+# 124 minutes, with every package already built successfully.
+#
+# Docker + NAS stack (samba4/aria2) + the debug toolchain are what pushed
+# rootfs past 104 MiB. 512 MiB leaves ~25% headroom and costs nothing at
+# runtime: this only sizes the partition inside the image file, it does not
+# reserve space on the SD card.
+#
+# If a future build fails with "failed to allocate ... blocks, out of space?",
+# raise this value instead of removing packages.
+CONFIG_TARGET_ROOTFS_PARTSIZE=512
+
 # ---- Build system ----------------------------------------------------
 CONFIG_CCACHE=y
 
