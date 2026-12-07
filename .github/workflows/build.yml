@@ -144,7 +144,7 @@ jobs:
           MISSING=0
           for pkg in dropbear openssh-sftp-server ttyd luci-app-ttyd gdb gdbserver strace tcpdump htop lsof vim bash curl ca-certificates rsync socat screen luci luci-i18n-base-zh-cn \
             pciutils usbutils ethtool sysstat procps-ng procps-ng-top i2c-tools mmc-utils \
-            docker luci-app-dockerman samba4-server luci-app-samba4 aria2 luci-app-aria2 smartdns luci-app-smartdns netdata nlbwmon luci-app-nlbwmon luci-app-banip wireguard-tools luci-proto-wireguard luci-app-statistics \
+            docker luci-app-dockerman aria2 luci-app-aria2 smartdns luci-app-smartdns netdata nlbwmon luci-app-nlbwmon luci-app-banip wireguard-tools luci-proto-wireguard luci-app-statistics \
             luci-theme-argon luci-app-argon-config luci-app-fileassistant luci-app-eqos luci-app-guest-wifi ddns-scripts luci-app-ddns luci-app-adguardhome luci-app-advanced; do
             if ! grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
               echo "::error::Package '$pkg' was NOT selected - build will miss it"
