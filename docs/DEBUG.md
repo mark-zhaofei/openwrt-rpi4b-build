@@ -155,3 +155,49 @@ GDB=$(find openwrt/staging_dir/toolchain-aarch64*/bin -name '*gdb' | head -1)
 | 网口不通 | `ip link`、`ethtool eth0`；确认烧的是 sdcard 镜像而非 sysupgrade |
 | LuCI 打不开 | `/etc/init.d/uhttpd status`；检查 192.168.1.1 是否被 PC 占用 |
 | SSH 连不上 | dropbear 是否运行、公钥是否正确写入 `/root/.ssh/authorized_keys`（权限 600） |
+
+## 9. 构建失败排查：samba4 与 musl 的冲突
+
+CI 在 2026-12-05 引入「极客栈」NAS/下载栈后，连续 9 次构建失败（run 20–28）。
+从失败 artifact 的 73MB `build.log` 定位到唯一硬卡点是 samba4：
+
+```
+source3/librpc/idl/ads.idl:2:10: fatal error: config.h: No such file or directory
+make[2]: *** [package/Makefile:99: package/install] Error 255
+make[1]: *** [.../.package_install] Error 2
+make: *** [.../include/toplevel.mk:233: world] Error 2
+```
+
+**判读要点：**
+
+- `package/install Error 255` 出现在 `make[2]`，说明失败发生在**单个包的 install 阶段**，
+  不是工具链、不是内核、也不是 `Generate .config`。
+- 真正的编译器报错是 `ads.idl` 找不到 `config.h` —— samba4 的 waf/autotools 混合构建在
+  musl + aarch64 下没有按序生成 `config.h` 就开始编译 IDL，属上游打包缺陷。
+- 用 `make -k V=s` 是能一次看清所有坏包的关键：不加 `-k` 只会在第一个坏包停下，
+  不加 `V=s` 只剩一句 `failed to build.`，没有真实编译错误。
+
+**处理（方案 A，2026-12-07 已落地，commit `23a5307`）：**
+
+`config/diffconfig` 与 `.github/workflows/build.yml` 两处必须**同时**改，否则
+`sanity check` 会因为找不到 `CONFIG_PACKAGE_samba4-server=y` 直接 `exit 1`：
+
+```diff
+ # config/diffconfig
+-CONFIG_PACKAGE_samba4-server=y
+-CONFIG_PACKAGE_luci-app-samba4=y
++# CONFIG_PACKAGE_samba4-server=y
++# CONFIG_PACKAGE_luci-app-samba4=y
+
+ # .github/workflows/build.yml  (Package sanity check 的 for 循环清单)
+-docker luci-app-dockerman samba4-server luci-app-samba4 aria2 luci-app-aria2 ...
++docker luci-app-dockerman aria2 luci-app-aria2 ...
+```
+
+恢复条件：上游修好 samba4 的 config.h 生成，或改用 `samba36` / `kmod-fs-cifs` 方案。
+**注意 samba4 只是 NAS 栈里第一个撞墙的包**，`aria2`、`minidlna`、`luci-app-adguardhome`
+仍在选中状态，再次失败时应继续按本节方法逐个定位（先看 `make[2]` 的包名，再看包内真实报错）。
+
+**samba4 不影响 WiFi：** 摘除前后逐 blob 校验，`files/etc/wifi-sta.conf`、
+`files/etc/uci-defaults/99-wifi-apsta`、`files/etc/init.d/wifi-sta-failover`、
+`files/usr/sbin/wifi-sta-failover`、`docs/WIFI.md` 五个文件 SHA 全部未变。
