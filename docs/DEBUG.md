@@ -339,3 +339,56 @@ assert not (req - sel), f"校验要求但配置没有: {sorted(req-sel)}"
 上述改动逐 blob 校验，`files/etc/wifi-sta.conf`、`files/etc/uci-defaults/99-wifi-apsta`、
 `files/etc/init.d/wifi-sta-failover`、`files/usr/sbin/wifi-sta-failover`、`docs/WIFI.md`
 五个文件 SHA 全部未变。
+
+### 9.9 判别「包坏了」还是「镜像生成坏了」：五个关键字的全文计数
+
+这是整个排查流程里最省时间的一步：先把 72MB 日志做全文计数，再决定往哪个方向查。
+**不要靠 grep 到第一个 `error:` 就下结论** —— 并行构建里大量 `error:` 是非致命的。
+
+```sh
+# 取失败 run 的完整 build.log（artifact 名形如 build-log-failure）
+python tools/fetch_artifact.py <run_id> <outdir>
+```
+
+然后统计这五个关键字：
+
+| 关键字 | 命中说明 | 该查什么 |
+| --- | --- | --- |
+| `ERROR: package/.* failed to build` | 有包真的编译失败 | 按 9.2 的方法定位具体包 |
+| `Collected errors` | opkg 安装期有错 | 看紧邻的下一行，通常是文件冲突 |
+| `Cannot install package` | 某包被 opkg 拒装 | 与上一条成对出现，指向冲突来源 |
+| `check_data_file_clashes` | 包间文件冲突 | 找到"wants to install X / already provided by Y" |
+| `ext4_allocate_best_fit_partial` | **镜像生成期空间不足** | 改 `CONFIG_TARGET_ROOTFS_PARTSIZE`，别删包 |
+
+**判读规则**：若前三个关键字全部为 **0**，`ERROR: package/` 也为 0，而
+`ext4_allocate_best_fit_partial` 出现 ≥1，那么结论是确定的：**所有包都编译并
+安装成功了，失败纯粹发生在镜像生成阶段，与包无关。** 此时继续查包是纯浪费。
+
+run 32（head `e1f6e4b`）的实测计数，可直接照此判读：
+
+```
+机房日志：build.log 72.9 MB / 305521 行
+  Collected errors                 0   <- 没有任何安装错误
+  Cannot install package           0
+  check_data_file_clashes          0
+  ERROR: package/                  0   <- 没有任何包编译失败
+  ext4_allocate_best_fit_partial   1   <- 唯一失败点
+```
+
+由于前四个都是 0，run 32 的包层是干净的。它死在 `include/image.mk:399` 的
+`root.ext4` 规则上，因为 `make_ext4fs -l 109051904`（104 MiB）装不下 401 MiB
+的未压缩 rootfs。细节见 `docs/PARTITION.md`。
+
+**同一个日志里的正向证据也要看**，否则容易把成功的包误判为失败。run 32 的
+samba4 完整走完了四步，说明它是好的：
+
+```
+Generating index for package ./samba4-server_4.18.11-r1_aarch64_cortex-a72.ipk
+Installing samba4-server (4.18.11-r1) to root...
+Configuring samba4-server.
+```
+
+> 早期一度把 samba4 判成"musl+aarch64 下编译不过"，正是因为只看到
+> `ads.idl: fatal error: config.h: No such file or directory` 这一行就下结论。
+> 那行来自 waf 的并行子任务，waf 随后跑完 667 个目标并产出了有效 ipk。
+> **判据是最终 ipk 是否生成、是否 Installing/Configuring 成功，不是中间某一行 error。**
