@@ -33,22 +33,8 @@ on:
   workflow_dispatch:
     inputs: ...            # 保持不变
   push:
-    branches: [main, dev]  # dev 也构建，但产物策略不同
-    paths:
-      - 'config/**'
-      - 'files/**'
-      - '.github/workflows/build.yml'
-  push:
-    tags: ['fw-*']         # 注意: YAML 里两个 push 要合并成一个
-```
-
-正确的合并写法（YAML 不允许重复 key）：
-
-```yaml
-on:
-  workflow_dispatch:
-    inputs: ...
-  push:
+    # master 删掉：本仓库默认分支是 main，从来没有 master，
+    # 留着只会让以后的人以为存在第二条交付线。
     branches: [main, dev]
     tags: ['fw-*']
     paths:
@@ -57,26 +43,39 @@ on:
       - '.github/workflows/build.yml'
 ```
 
-**注意**：`paths` 过滤器对 **tag 推送同样生效**（GitHub 文档明确说明，
-`push` 的 `branches`/`tags` 与 `paths` 是求与的关系）。后果只有一种：
+**这三种过滤器要写在同一节里，不能写两个 `push:`**。YAML 不允许重复 key，
+写两个 `push:` 不会报错，但**后一个会静默覆盖前一个**，结果是 tag 能触发、
+分支再也不能触发（或反过来）。这类错误在 Actions 里只表现为「怎么不跑了」，
+很难查。
 
-- 从「改了 `config/**` 的新 commit」打 tag → `paths` 命中 → 正常构建 ✅
-- 给「同一个已构建过的 commit」再打第二个 tag（例如先打 rc 再打 stable）
-  → `paths` 不命中 → **不会构建** ❌
+**`branches: [main, dev]` 是纯新增，没有它 `dev` 分支根本不会构建**，
+计划的第 1 步（推空提交验证 dev 能构建）会直接失败。
 
-第二种情况是真实需求（同一 commit 先 rc 后 stable），但**正确做法不是绕过
-构建，而是不要重新构建**：那个 commit 的产物已经在 Artifact 里，直接用
-Release 关联即可：
+**注意：`paths` 对 tag 推送不生效**（此前这段写反了，已按 GitHub 官方文档纠正）。
 
-```sh
-gh release create fw-stable-v24.10.8-1 --prerelease=false \
-  --notes "verified: $(cat verify-result.txt)" \
-  --target <已构建过的 commit sha>
-```
+官方原文（`on.<push|pull_request>.<paths|paths-ignore>` 一节）：
 
-所以**保持 `paths` 不变，不要为 tag 拆第二个 workflow**。拆两个 workflow 会
-失去「tag 必然对应一次真实构建」这条约束，反而更容易发出未经构建的 Release。
-本节保留这个结论，是为了避免以后有人看到「tag 没触发构建」就去改 `paths`。
+> "Path filters are not evaluated for pushes of tags."
+
+也就是三种过滤器的关系是：
+
+| 组合 | 关系 | 依据 |
+| --- | --- | --- |
+| `branches` 内部多个模式 | 或（任一命中） | "If at least one path matches a pattern in the `paths` filter, the workflow runs." |
+| `branches` 与 `paths` | **与**（都满足才跑） | "…will only run when both filters are satisfied." |
+| `tags` 与 `paths` | **`paths` 不参与判断** | "Path filters are not evaluated for pushes of tags." |
+
+所以「同一 commit 先打 rc 再打 stable」这个真实需求**不会**被 `paths` 拦掉，
+tag 推送照样会触发构建。之前据此推出的「要先 touch config 才能重打 tag」
+是不成立的，那条建议已经删掉。
+
+但**仍然不要为 tag 拆第二个 workflow**：拆开之后就失去「tag 必然对应一次
+真实构建」这条约束，反而更容易发出未经构建的 Release。当前这份 workflow
+的打 tag 行为已经是正确的，不需要额外机制。
+
+> 顺带一条与这里无关、但容易混淆的差异：`branches` 与 `branches-ignore`
+> 不能同时使用（文档：`You cannot use both the branches and branches-ignore
+> filters for the same event.`），要排除就用 `!` 前缀。
 
 ---
 
