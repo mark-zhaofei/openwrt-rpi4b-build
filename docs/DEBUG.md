@@ -156,48 +156,111 @@ GDB=$(find openwrt/staging_dir/toolchain-aarch64*/bin -name '*gdb' | head -1)
 | LuCI 打不开 | `/etc/init.d/uhttpd status`；检查 192.168.1.1 是否被 PC 占用 |
 | SSH 连不上 | dropbear 是否运行、公钥是否正确写入 `/root/.ssh/authorized_keys`（权限 600） |
 
-## 9. 构建失败排查：samba4 与 musl 的冲突
+## 9. 构建失败排查：从并行日志里找出真正的失败包
 
-CI 在 2026-12-05 引入「极客栈」NAS/下载栈后，连续 9 次构建失败（run 20–28）。
-从失败 artifact 的 73MB `build.log` 定位到唯一硬卡点是 samba4：
+> 本节内容经过一次自我更正。初版曾把失败的锅扣在 samba4 头上，事后逐行复核证伪，
+> 真正的元凶是 `luci-app-fileassistant` 与 `luci-app-advanced` 的文件冲突。
+> 这一节的排查方法比结论更重要 —— 并行日志非常容易骗人。
 
-```
-source3/librpc/idl/ads.idl:2:10: fatal error: config.h: No such file or directory
-make[2]: *** [package/Makefile:99: package/install] Error 255
-make[1]: *** [.../.package_install] Error 2
-make: *** [.../include/toplevel.mk:233: world] Error 2
-```
+### 9.1 并行日志的三个陷阱
 
-**判读要点：**
+构建用 `make -j$(nproc) -k V=s`，日志是**多任务交错**的：
 
-- `package/install Error 255` 出现在 `make[2]`，说明失败发生在**单个包的 install 阶段**，
-  不是工具链、不是内核、也不是 `Generate .config`。
-- 真正的编译器报错是 `ads.idl` 找不到 `config.h` —— samba4 的 waf/autotools 混合构建在
-  musl + aarch64 下没有按序生成 `config.h` 就开始编译 IDL，属上游打包缺陷。
-- 用 `make -k V=s` 是能一次看清所有坏包的关键：不加 `-k` 只会在第一个坏包停下，
-  不加 `V=s` 只剩一句 `failed to build.`，没有真实编译错误。
+1. **相邻即因果是错觉**。Python 扩展的编译行常常紧挨着 samba 的报错出现，
+   看起来像"Python 编译导致 samba 失败"，实际两者在不同子进程里跑，毫无关系。
+2. **`fatal error` 不等于构建失败**。waf/meson 这类并行构建器里，单个 task 内的
+   `fatal error` 可能只是非致命分支，构建器会继续跑完其余步骤并**正常产出包**。
+3. **真正的致命行可能在几万行之后**。本次 `make` 失败行（`package/install Error 255`）
+   与可疑包（samba4）的编译日志隔了 9000+ 行，肉眼断章取义几乎必然出错。
 
-**处理（方案 A，2026-12-07 已落地，commit `23a5307`）：**
+### 9.2 正确的排查顺序（务必按序执行）
 
-`config/diffconfig` 与 `.github/workflows/build.yml` 两处必须**同时**改，否则
-`sanity check` 会因为找不到 `CONFIG_PACKAGE_samba4-server=y` 直接 `exit 1`：
+```bash
+# 第 1 步：opkg 汇总块，一眼看到真凶（不要先搜 "error"！）
+grep -n "Collected errors" build.log
+grep -n "Cannot install package" build.log
 
-```diff
- # config/diffconfig
--CONFIG_PACKAGE_samba4-server=y
--CONFIG_PACKAGE_luci-app-samba4=y
-+# CONFIG_PACKAGE_samba4-server=y
-+# CONFIG_PACKAGE_luci-app-samba4=y
+# 第 2 步：正向确认包到底有没有装上
+grep -n "Installing .* to root" build.log | grep X
+grep -n "Configuring X" build.log
 
- # .github/workflows/build.yml  (Package sanity check 的 for 循环清单)
--docker luci-app-dockerman samba4-server luci-app-samba4 aria2 luci-app-aria2 ...
-+docker luci-app-dockerman aria2 luci-app-aria2 ...
+# 第 3 步：确认"编译"是否真的成功 —— 看 ipk 是否生成，而非看有无 error
+grep -n "Generating index for package ./X_" build.log
 ```
 
-恢复条件：上游修好 samba4 的 config.h 生成，或改用 `samba36` / `kmod-fs-cifs` 方案。
-**注意 samba4 只是 NAS 栈里第一个撞墙的包**，`aria2`、`minidlna`、`luci-app-adguardhome`
-仍在选中状态，再次失败时应继续按本节方法逐个定位（先看 `make[2]` 的包名，再看包内真实报错）。
+判断口诀：
 
-**samba4 不影响 WiFi：** 摘除前后逐 blob 校验，`files/etc/wifi-sta.conf`、
-`files/etc/uci-defaults/99-wifi-apsta`、`files/etc/init.d/wifi-sta-failover`、
-`files/usr/sbin/wifi-sta-failover`、`docs/WIFI.md` 五个文件 SHA 全部未变。
+| 想确认 | 看什么 |
+| --- | --- |
+| 包编译成功了吗 | `Generating index for package ./X_*.ipk` 是否出现 |
+| 包安装成功了吗 | `Installing X (...) to root...` |
+| 包配置成功了吗 | `Configuring X.` |
+| 真正的失败原因 | `Collected errors` 之后的 `* ...` 明细行 |
+
+### 9.3 本次实例：samba4 是被冤枉的
+
+同一份 run 28 日志里，samba4 的正向证据齐备：
+
+```
+Generating index for package ./samba4-server_4.18.11-r1_aarch64_cortex-a72.ipk
+Installing samba4-server (4.18.11-r1) to root...
+Configuring samba4-server.
+```
+
+而 `ads.idl:2:10: fatal error: config.h` 只是 waf 并行 task 内的非致命报错，
+waf 随后照常跑完 `[605/667]` 并产出完整 ipk。**samba4 本身完全可用。**
+
+参照 LEDE（`coolsnowwolf/packages@master:net/samba4`，版本 4.24.6）也印证了这点：
+它相比 OpenWrt 24.10 feeds（4.18.11）只多了两处，且都不是本病根 ——
+① 多一个 `104-fix-build-on-aarch64-and-riscv64.patch`，只改 ldb 测试里的
+`discard_const` 强转，与 `config.h` 无关；② `Build/Compile` 里多两行
+`$(LN)`，把 `compile_et_samba` / `asn1_compile_samba` 软链进 `$(PKG_BUILD_DIR)/bin/`。
+
+### 9.4 真正的元凶：LuCI 包文件冲突
+
+```
+ConfCollected errors:
+ * check_data_file_clashes: Package luci-app-fileassistant wants to install file
+     .../usr/lib/lua/luci/controller/fileassistant.lua
+     But that file is already provided by package * luci-app-advanced
+ * opkg_install_cmd: Cannot install package luci-app-fileassistant.
+```
+
+共 7 个文件撞车，全部由 `luci-app-advanced` 重复提供。原因是 kenzok8 源里
+`luci-app-advanced` 的定位就是 "Advanced Settings **and File Manager**"，
+它内建了 fileassistant 全套文件：
+
+```
+luasrc/controller/fileassistant.lua
+luasrc/view/fileassistant.htm
+htdocs/luci-static/resources/fileassistant/fb.css
+htdocs/luci-static/resources/fileassistant/fb.js
+htdocs/luci-static/resources/fileassistant/file-icon.png
+htdocs/luci-static/resources/fileassistant/folder-icon.png
+htdocs/luci-static/resources/fileassistant/link-icon.png
+```
+
+**`luci-app-fileassistant` 是 `luci-app-advanced` 的真子集，二者只能选一个。**
+保留 `luci-app-advanced` 即可，文件管理器功能不损失。
+
+### 9.5 选包前的检查清单（血泪版）
+
+加任何社区包（尤其 kenzok8 这种聚合源）之前，先做四件事：
+
+1. **查上游是否还在维护** —— 用正确的 ref。`openwrt/packages` 默认分支是 `master`，
+   没有 `main`；用错 ref 拿到的 404 会让人误判"上游已移除"。查不到 ≠ 不存在。
+2. **查版本与分支是否匹配** —— feeds 是 `openwrt-24.10` 分支，就不要拿 master 的
+   行为做推断（本次 samba4 两分支版本差 4.18.11 vs 4.24.6）。
+3. **查包与包之间是否文件重叠** —— 把各包 `htdocs/`→`www/`、`luasrc/`→`usr/lib/lua/luci/`、
+   `root/`→`/` 映射成**安装目标路径**再交叉比对。本次对 6 个 kenzok8 包做了这个比对，
+   82 个目标路径零重叠（fileassistant 那处是唯一冲突）。
+4. **查是否有架构相关 patch** —— aarch64/riscv64 在 musl 下常需额外补丁。
+
+排查包冲突的可靠做法：用一次 `git/trees/<branch>?recursive=1` 拉整仓文件清单，
+比逐包调 API 稳（逐包查容易被限流 403，误报成"包不存在"）。
+
+### 9.6 不影响 WiFi
+
+上述改动逐 blob 校验，`files/etc/wifi-sta.conf`、`files/etc/uci-defaults/99-wifi-apsta`、
+`files/etc/init.d/wifi-sta-failover`、`files/usr/sbin/wifi-sta-failover`、`docs/WIFI.md`
+五个文件 SHA 全部未变。
