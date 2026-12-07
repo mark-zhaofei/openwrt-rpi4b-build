@@ -47,11 +47,42 @@ error: ext4_allocate_best_fit_partial: failed to allocate 1603 blocks, out of sp
 23.98% of uncompressed filesystem size (411144.75 Kbytes)   <- rootfs 401 MiB
 ```
 
+### 怎么确认「改 PARTSIZE 就是对的修法」
+
+看 run 32 完整日志里 `root.ext4` 那条实际命令，`-l` 就是 PARTSIZE：
+
+```
+make_ext4fs -L rootfs -l 109051904 -b 4096 -m 0 -T 1784877710 \
+    .../root.ext4   .../root-bcm27xx/
+
+# 109051904 字节 = 104 MiB  ←  CONFIG_TARGET_ROOTFS_PARTSIZE
+```
+
+所以 `make[5]: *** [image.mk:399: .../root.ext4] Error 1` 这个失败点，
+确实由 PARTSIZE 控制，改它就能解决。**不要**去删包或裁 rootfs。
+
+### 为什么选 512 而不是 256
+
+用 run 32 日志里的真实数字验算：
+
+| PARTSIZE | make_ext4fs -l | 未压缩 rootfs | 余量 | 结论 |
+| --- | --- | --- | --- | --- |
+| 104 MiB | 109051904 | 401.5 MiB | −297.5 MiB | 不够（run 32 就死在这） |
+| 256 MiB | 268435456 | 401.5 MiB | **−145.5 MiB** | 仍然不够 |
+| 512 MiB | 536870912 | 401.5 MiB | **+110.5 MiB** | 够（约 27% 余量） |
+
+256 是个容易踩的中间值：看起来翻了一倍多，实际依然装不下。选 512。
+
+镜像总大小也不成问题：`p2 = KERNEL_PARTSIZE(默认 64) + ROOTFS_PARTSIZE(512)
+= 576 MiB`，而卡是 30436 MiB。
+
+### 对 /overlay 的影响
+
 改成 512 后，构建出的镜像里 p2 就是 512 MiB。按上面测出的结构，
 `/overlay` 的可写层也会随之变大：可写层 ≈ p2 − squashfs（压缩后约 96 MB，
-即构建日志里的 `snapshot 96.28 MB`）。也就是**约 400 MB 出头**，而不是
-简单的「512 减去一点」。这**顺带解决了「overlay 太小」这个一直存在的问题**，
-不需要额外的分区扩容脚本。
+即构建日志里的 `Filesystem size 98590.79 Kbytes (96.28 Mbytes)`）。
+也就是**约 400 MB 出头**，而不是简单的「512 减去一点」。这**顺带解决了
+「overlay 太小」这个一直存在的问题**，不需要额外的分区扩容脚本。
 
 > 注意一个容易想错的地方：`/overlay` 不是「p2 剩下的全部空间」那么宽松。
 > squashfs 和 ext4 可写层**共用 p2 内的同一块区域**，两者之和受 p2 上限约束。
