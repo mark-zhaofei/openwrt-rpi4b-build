@@ -1,0 +1,336 @@
+#!/bin/sh
+# usb-rescue-guide -- 在板子上一步一步把「没有网络」这件事救回来。
+#
+# 为什么需要它：能用 U 盘救砖的场景，恰恰就是板子连不上网、SSH 可能也进不去的
+# 场景。这时候需要的是一个「不用记命令、按提示往下走」的东西，而不是一篇要
+# 来回翻的文档。本脚本只做只读探测 + 打印下一步该敲什么，**不写任何配置**。
+#
+# 用法（板子上，串口或 ttyd 里）：
+#   usb-rescue-guide             # 自动探测并打印当前状态 + 下一步
+#   usb-rescue-guide --mount     # 探测到 U 盘但没挂载时，帮着挂上
+#   usb-rescue-guide --list      # 只列出 U 盘上的固件镜像
+#   usb-rescue-guide --flash [IMG]  # 调 ota-upgrade --from-usb 刷写
+#
+# 设计原则：
+#   * 只读优先。除了 --mount/--flash，不改任何东西。
+#   * 每一步都打印「你现在在哪、下一步敲什么」，避免用户卡在某个提示上。
+#   * 不依赖 lsblk（精简镜像里常常没有），只用 /proc/partitions + /sys。
+#
+# 为什么**不能**用 set -e（这一条是用真机语义验证出来的，别改回去）：
+#   本脚本大量使用 `x=$(cmd)` 形式的命令替换取 sysfs 值，而 POSIX 规定
+#   简单赋值的退出码 = 命令替换的退出码。`cat /sys/block/sda/size` 在设备
+#   刚拔、sysfs 节点消失时会返回 1；`find` 在目录不存在、`grep -o` 在
+#   cmdline 里没有 root= 时也都返回 1。实测（dash/bash 一致）：
+#       set -e + x=$(cat 不存在的文件)  -> 脚本在第 A 行就死，什么都不打
+#       case 分支里的裸函数调用      -> 不豁免，同样直接终止
+#   也就是说救援向导最该输出提示的那些"异常态"，恰好全被 set -e 掐死。
+#   所以这里只开 set -u（抓未定义变量），所有取值的赋值都显式 || true。
+
+set -u
+
+MOUNT_DIR=/mnt/usb
+say()  { printf '%s\n' "$*"; }
+hr()   { say "----------------------------------------------------------"; }
+step() { printf '\n== %s ==\n' "$*"; }
+
+# ---------- 探测：这颗块设备是不是真的 USB ----------
+# 只看「sdX 的 device 路径里带 /usb」，不能凭设备名猜。板子上 SD 卡是
+# mmcblk0，U 盘是 sda，但在别的机器上 sda 可能就是内置盘。
+usb_blocks() {
+    for b in /sys/block/sd*; do
+        [ -e "$b" ] || continue
+        n=$(basename "$b")
+        real=$(readlink -f "$b/device" 2>/dev/null || true)
+        case "$real" in
+            */usb*) echo "$n" ;;
+        esac
+    done
+    return 0
+}
+
+# 列出某块设备的分区（不依赖 lsblk，直接查 sysfs）
+usb_partitions() {
+    blk="$1"
+    for p in /sys/block/"$blk"/"$blk"*; do
+        [ -d "$p" ] || continue
+        [ -f "$p/partition" ] || continue
+        basename "$p"
+    done
+}
+
+dev_exists() { [ -b "/dev/$1" ]; }
+
+# 找 U 盘上的固件镜像（和 ota-upgrade 用同一套目录与命名规则）
+# 每个目录单独 find，并把退出码吃掉：目录不存在时 find 返回 1，
+# 若整段并成一个管道，最后一个 find 的失败会变成整个函数的返回值，
+# 调用方 `imgs=$(find_images)` 就会抛错。
+find_images() {
+    for d in /mnt /media /tmp/mnt /run/media /overlay "$MOUNT_DIR"; do
+        [ -d "$d" ] || continue
+        find "$d" -maxdepth 3 -type f \
+             \( -name '*sysupgrade*.img' -o -name '*sysupgrade*.img.gz' \
+                -o -name '*factory*.img'   -o -name '*factory*.img.gz' \) \
+             2>/dev/null || true
+    done
+    return 0
+}
+
+# ---------- 当前根设备：判断现在到底从哪儿跑 ----------
+show_root() {
+    step "1) 现在从哪儿启动"
+    root=$(grep -o 'root=[^ ]*' /proc/cmdline 2>/dev/null | head -1 || true)
+    say "   /proc/cmdline: ${root:-<没有 root= 参数>}"
+    # 根挂载点：优先用 mount 输出，/proc/mounts 一定有
+    dev=$(awk '$2=="/"{print $1}' /proc/mounts 2>/dev/null | head -1 || true)
+    say "   根文件系统设备: ${dev:-<未知>}"
+    case "$dev" in
+        /dev/sd*)       say "   => 正在从 U 盘启动（这就是救援盘在工作）" ;;
+        /dev/mmcblk*)   say "   => 正在从 SD 卡启动" ;;
+        /dev/ubi*|ubiblock*|/dev/mtd*) say "   => 正在从 NAND/SPI 启动" ;;
+        *)              say "   => 其它介质" ;;
+    esac
+}
+
+# ---------- U 盘枚举 ----------
+show_usb() {
+    step "2) U 盘有没有被认出来"
+    blocks=$(usb_blocks || true)
+    if [ -z "$blocks" ]; then
+        say "   没有枚举到任何 USB 块设备。"
+        say ""
+        say "   按这个顺序排查（从最常见到最少见）："
+        say "     a) U 盘插稳了吗？换一个口试试（避开那个外接 hub）"
+        say "     b) 内核有没有 USB 存储支持："
+        say "          lsmod | grep -E 'usb_storage|uas|sd_mod'"
+        say "          cat /proc/partitions"
+        say "     c) 如果有 usb_storage 但没 sdX，可能是供电不足："
+        say "          换带供电的 hub，或换一个低功耗 U 盘"
+        say "     d) 确认当前固件是带 usb-storage 的那一版："
+        say "          grep -c kmod-usb-storage /etc/openwrt_release 2>/dev/null"
+        return 1
+    fi
+    say "   USB 块设备: $blocks"
+    for b in $blocks; do
+        sz=$(cat /sys/block/"$b"/size 2>/dev/null || true)
+        [ -n "$sz" ] && say "     /dev/$b  大小 $((sz * 512 / 1024 / 1024)) MiB"
+        parts=$(usb_partitions "$b" || true)
+        if [ -n "$parts" ]; then
+            for p in $parts; do
+                psz=$(cat /sys/block/"$b"/"$p"/size 2>/dev/null || true)
+                [ -n "$psz" ] && say "       分区 /dev/$p  $((psz * 512 / 1024 / 1024)) MiB"
+            done
+        else
+            say "       (没有分区表 —— 可能是空的镜像盘，或分区表坏了)"
+        fi
+    done
+    return 0
+}
+
+# ---------- 挂载状态 ----------
+show_mount() {
+    step "3) U 盘挂上了没有"
+    found=0
+    for b in $(usb_blocks || true); do
+        for p in $(usb_partitions "$b" || true); do
+            mp=$(awk -v d="/dev/$p" '$1==d{print $2}' /proc/mounts 2>/dev/null | head -1 || true)
+            if [ -n "$mp" ]; then
+                say "   /dev/$p 已挂在 $mp"
+                found=1
+            else
+                say "   /dev/$p 未挂载"
+            fi
+        done
+    done
+    if [ "$found" -eq 0 ]; then
+        say ""
+        say "   下一步（二选一）："
+        say "     自动挂：usb-rescue-guide --mount"
+        say "     手动挂：mkdir -p $MOUNT_DIR && mount -t vfat /dev/sda1 $MOUNT_DIR"
+        say "     （fat 挂不上就试 -t auto；镜像盘的 p1 是 FAT32）"
+        return 1
+    fi
+    return 0
+}
+
+# ---------- 找镜像 ----------
+show_images() {
+    step "4) U 盘上有可刷的固件吗"
+    imgs=$(find_images || true)
+    if [ -z "$imgs" ]; then
+        say "   没找到 .img / .img.gz。"
+        say ""
+        say "   救援 U 盘上应当有这两个之一（在同一层目录）："
+        say "     openwrt-*-rpi-4-*-squashfs-sysupgrade.img.gz   <- 首选"
+        say "     openwrt-*-rpi-4-*-squashfs-factory.img.gz      <- 整盘写用这个"
+        say ""
+        say "   如果 U 盘是空的：在另一台电脑上用 Rufus 选 DD 模式写入"
+        say "   .img.gz，然后把 U 盘插回来。"
+        return 1
+    fi
+    n=0
+    for i in $imgs; do
+        n=$((n + 1))
+        sz=$(wc -c < "$i" 2>/dev/null || echo 0)
+        say "   [$n] $i  ($((sz / 1024 / 1024)) MiB)"
+    done
+    say ""
+    say "   下一步：usb-rescue-guide --flash"
+    return 0
+}
+
+# ---------- 无线状态 ----------
+show_wifi() {
+    step "5) 无线起来了吗（这是救援盘的意义所在）"
+    if [ -d /sys/class/ieee80211 ]; then
+        n=$(ls /sys/class/ieee80211 2>/dev/null | wc -l || echo 0)
+        say "   wiphy 数量: $n"
+    else
+        say "   没有 wiphy —— 板载 brcmfmac 或 USB 网卡都没驱动起来"
+    fi
+    if command -v iw >/dev/null 2>&1; then
+        iw dev 2>/dev/null | sed 's/^/     /' || say "     (iw dev 无输出)"
+    else
+        say "   (没有 iw 命令)"
+    fi
+    # 有没有拿到地址
+    got=0
+    for i in /sys/class/net/*; do
+        [ -e "$i" ] || continue
+        nm=$(basename "$i")
+        case "$nm" in
+            lo|eth*|*ap*|br-*) continue ;;
+        esac
+        os=$(cat "$i/operstate" 2>/dev/null || true)
+        if [ "$os" = "up" ]; then
+            say "     接口 $nm: up"
+            got=1
+        fi
+    done
+    if [ "$got" -eq 0 ]; then
+        say ""
+        say "   没有无线接口是 up 的。检查："
+        say "     logread | grep -iE 'wpa_supplicant|wifi-sta' | tail -20"
+        say "     cat /etc/wifi-sta.conf     # 候选热点清单（密码已打码显示）"
+        say "   如果热点名/密码不对，用 U 盘改这个文件后重启："
+        say "     vi /etc/wifi-sta.conf"
+    fi
+}
+
+# ---------- 主流程 ----------
+main() {
+    case "${1:-}" in
+        --list)
+            show_images
+            exit $?
+            ;;
+        --mount)
+            init_mount
+            exit $?
+            ;;
+        --flash)
+            shift
+            do_flash "${1:-}"
+            exit $?
+            ;;
+    esac
+
+    say "=========================================================="
+    say " U 盘救援向导   $(date)"
+    say "=========================================================="
+    say " 只读探测，不会修改任何配置。除 --mount / --flash 外不写盘。"
+
+    show_root || true
+    hr
+    # 4) 找镜像 不能挂在 "show_usb 成功" 的分支里：没枚举到 U 盘时，
+    # 用户最需要知道的恰恰也是"我的镜像到底在不在盘上"。原版
+    # `if show_usb; then ... show_images; fi` 会在没 U 盘时整段跳过第 3、4
+    # 步，把最有用的两句提示一起吞掉。改成无条件跑，各自打印自己的诊断。
+    show_usb || true
+    hr
+    show_mount || true
+    hr
+    show_images || true
+    hr
+    show_wifi || true
+    hr
+
+    step "汇总：下一步该做什么"
+    say "   有镜像且已挂载 ->  usb-rescue-guide --flash"
+    say "   有 U 盘未挂载   ->  usb-rescue-guide --mount"
+    say "   没枚举到 U 盘   ->  按上面 2) 的 a~d 逐条排查"
+    say "   只是想回退     ->  断电、拔 U 盘、插回 SD 卡、上电"
+    say ""
+}
+
+init_mount() {
+    mounted_any=0
+    seen_any=0
+    for b in $(usb_blocks || true); do
+        for p in $(usb_partitions "$b" || true); do
+            seen_any=1
+            mp=$(awk -v d="/dev/$p" '$1==d{print $2}' /proc/mounts 2>/dev/null | head -1 || true)
+            if [ -n "$mp" ]; then
+                say "/dev/$p 已经挂在 $mp，不用再挂"
+                mounted_any=1
+                continue
+            fi
+            mkdir -p "$MOUNT_DIR"
+            say "挂载 /dev/$p -> $MOUNT_DIR"
+            if mount -t vfat "/dev/$p" "$MOUNT_DIR" 2>/dev/null \
+               || mount "/dev/$p" "$MOUNT_DIR" 2>/dev/null; then
+                say "  OK。可以跑 usb-rescue-guide --list 看看镜像"
+                mounted_any=1
+            else
+                say "  失败。文件系统可能不是 FAT（试试 mount -t ext4），"
+                say "  或者分区本身有问题（dmesg | tail -20 看看）"
+            fi
+        done
+    done
+    # 静默返回 0 是最差的结果：用户敲了 --mount，什么都没说就退出了。
+    if [ "$seen_any" -eq 0 ]; then
+        say "没枚举到任何 USB 块设备，没有可挂的东西。"
+        say "先跑一次 usb-rescue-guide（不带参数）看第 2) 步的 a~d 排查项。"
+        return 1
+    fi
+    [ "$mounted_any" -eq 1 ] || return 1
+    return 0
+}
+
+do_flash() {
+    img="${1:-}"
+    if [ -z "$img" ]; then
+        imgs=$(find_images || true)
+        img=$(printf '%s\n' "$imgs" | sort | tail -1 || true)
+    fi
+    [ -n "$img" ] || { say "没找到镜像，先跑 usb-rescue-guide --list"; exit 1; }
+    [ -f "$img" ] || { say "指定的路径不存在: $img"; exit 1; }
+
+    # 自检：镜像是不是就在"当前正在运行的那个盘"上？
+    # 如果板子是从 U 盘启动的（root=/dev/sda2），而镜像也在同一个 sda 上，
+    # 那么 sysupgrade 一边解压 .gz 一边写 flash，读的正是这块盘 ——
+    # 中途一旦需要重新枚举/重读，就可能拿到半截数据。
+    # 这种情况不是不能刷，但必须先让用户知道风险并显式确认。
+    rootdev=$(awk '$2=="/"{print $1}' /proc/mounts 2>/dev/null | head -1 || true)
+    imgdev=$(df "$img" 2>/dev/null | awk 'NR==2{print $1}' || true)
+    case "$rootdev" in
+        /dev/sd*)
+            # 只比较"盘"这一级（sda 而不是 sda1/sda2）
+            rdisk=$(printf '%s' "$rootdev" | sed 's/[0-9]*$//' 2>/dev/null || true)
+            idisk=$(printf '%s' "$imgdev" | sed 's/[0-9]*$//' 2>/dev/null || true)
+            if [ -n "$rdisk" ] && [ "$rdisk" = "$idisk" ]; then
+                say ""
+                say "  ⚠ 注意：你现在就是从 $rootdev 启动的，而镜像也在同一块盘上。"
+                say "    刷写过程中这块盘要持续被读（解压 .gz），有读到半截的风险。"
+                say "    更稳的做法：把镜像放在别的地方（或先 cp 到 /tmp），再刷。"
+                say "    继续刷也可以，sysupgrade 会在解压失败时报错中止。"
+                say ""
+            fi
+            ;;
+    esac
+
+    say "即将刷写: $img"
+    say "（会调用 ota-upgrade --from-usb，它会先做 gzip/sha256 校验和 dry run）"
+    exec ota-upgrade --from-usb "$img"
+}
+
+main "$@"
