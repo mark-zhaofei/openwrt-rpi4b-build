@@ -40,47 +40,111 @@ SD 卡不在位时直接落到 USB-MSD。这是 RPi 4B 出厂默认行为，**�
 
 ## 二、制作 U 盘救援盘（PC 侧，Windows）
 
-### 2.1 直接写 OpenWrt 镜像（推荐，最省事）
+### 2.0 先把「写不写得下」这件事说准（实测，别猜）
 
-用 Rufus 或 Balena Etcher 把 `openwrt-*-rpi-4-*-factory.img.gz` 直接写到 U 盘。
+这里原来写错了一次，必须纠正，因为结论直接决定你怎么做盘。
 
-- Rufus：选 U 盘 → 选 `.img.gz`（Rufus 支持 gz 直读）→ 开始 → **DD 模式**
-- 结果：U 盘上自动出现
-  - p1：FAT32，约 256 MiB（`CONFIG_TARGET_KERNEL_PARTSIZE=256`）
-  - p2：Linux，8192 MiB
-  - 剩余 ~0.6 GiB（8 GB 盘放得下，见下方容量核算）
+**关键事实：镜像文件的体积 ≠ 镜像里声明的分区体积。**
 
-**注意**：8 GB U 盘实际可用约 7.45 GiB（7,629 MiB，按标称 8×10⁹ 字节折算）。
-而 p1+p2 = 256+8192 = 8448 MiB = 8.25 GiB > 7.45 GiB，**写不下**。
+实测 `openwrt-bcm27xx-bcm2711-rpi-4-squashfs-factory.img.gz`（旧 64/512 版）：
 
-所以 U 盘救援盘**必须用更小的分区尺寸**，见 2.2。
-
-### 2.2 定制小分区镜像（8 GB U 盘专用，推荐）
-
-单靠 Rufus 写现成镜像是写不进 8 GB U 盘的，因为镜像的 p2 就有 8192 MiB。
-
-**先看实际占用，避免误判**（本次实测 `squashfs-factory.img.gz`，旧的 64/512 版）：
-
-| 项 | 值 |
+| 项 | 实测值 |
 | --- | --- |
-| 压缩后 | 105.4 MiB |
-| 解压后原始大小 | 168.3 MiB |
-| MBR 声明的 p1 | startLBA=8192（4.0 MiB 处），64.0 MiB |
-| MBR 声明的 p2 | startLBA=147456（72.0 MiB 处），512.0 MiB |
-| 分区表结束位置 | 584.0 MiB |
+| .gz 压缩包 | 105.4 MiB |
+| 解压后 `.img` | **168.3 MiB**（176,454,428 字节） |
+| MBR 里声明的 p1 | type=0x0c, startLBA=8192（4.0 MiB 处），131,072 扇区 = **64.0 MiB** |
+| MBR 里声明的 p2 | type=0x83, startLBA=147456（72.0 MiB 处），1,048,576 扇区 = **512.0 MiB** |
+| 分区表覆盖到 | 584.0 MiB（末扇区 (147456+1048576)×512 = 612,368,384 字节） |
 
-即**分区表决定镜像必须占多大**，与实际使用了多少无关。rootfs 实际内容
-只有 ~100 MiB 左右，却被 512 MiB 的分区"撑"成了 584 MiB 的镜像。
-所以救援盘的正确做法是**把 p2 调小到刚好够用**：
+所以 **168 MiB 的 .img 写进 8 GB U 盘完全没问题** —— 8 GB 标称盘实际
+7,629 MiB（7.45 GiB），写 168 MiB 只占 2%。
 
-| p2 取值 | p1+p2 | 占 8 GB 盘比例 | 结论 |
+那什么时候才会写不下？只有一种情况：**镜像里的分区表本身超出了 U 盘容量**。
+新固件的 p1=256 + p2=8192，两者相加是 8,448 MiB，但 **MBR 实际跨度是
+8,456 MiB**（多出 8 MiB，原因见下面 2.1）= 8.26 GiB > 7,629 MiB，
+这个**分区表**就放不进 8 GB 盘了，写盘工具会报错或截断。
+
+一句话记住：**能不能写进 U 盘，看的是 MBR 分区表的总跨度，不是文件大小。**
+而决定 MBR 跨度的是 `CONFIG_TARGET_KERNEL_PARTSIZE` 和
+`CONFIG_TARGET_ROOTFS_PARTSIZE`。
+
+另一条同样重要、之前也搞混过的事实：
+
+> **主卡固件（p2=8192）绝对不能直接拿去当 U 盘救援盘。**
+> 不是因为写不下（8 GB 正好卡在边界），而是因为它的分区表跨度是 8.26 GiB，
+> 而 8 GB 盘只有 7.45 GiB —— 差 **826.6 MiB**，差这一点就写不进去。
+
+### 2.1a 为什么「两个分区相加」永远差 8 MiB（这条是逐扇区验出来的）
+
+上面表格里 `p1+p2` 和「MBR 实际跨度」总是差 **正好 8 MiB**，这不是笔误。
+上游 `target/linux/bcm27xx/image/gen_rpi_sdcard_img.sh` 的分区生成是：
+
+```sh
+align=4096                       # 单位 KiB
+set $(ptgen -o $OUTPUT -h 4 -s 63 -l $align \
+        -t c  -p ${BOOTFSSIZE}M \
+        -t 83 -p ${ROOTFSSIZE}M)
+```
+
+`ptgen` 收到 `-l 4096` 后换算成 **8192 扇区 = 4 MiB** 的对齐单位，而它对每个
+分区的起始位置用的是 **(上一次结束位置 / 对齐单位 + 1) × 对齐单位** ——
+注意那个 **+1**：即使上一分区刚好结束在对齐边界上，它也会**再前进一个单位**。
+于是 p1 和 p2 各自的起点前都留了 4 MiB，合计 8 MiB 的「空隙」。
+
+用真实 v24.10.8 镜像逐扇区对账（`squashfs-factory` 与 `ext4-factory` 两个
+变体的 MBR 完全相同）：
+
+| 项 | 公式推算 | 真实镜像 MBR |
+| --- | --- | --- |
+| p1 start | 8192 扇区 (4.0 MiB) | **8192** ✓ |
+| p1 size | 131072 扇区 (64.0 MiB) | **131072** ✓ |
+| p2 start | 147456 扇区 (72.0 MiB) | **147456** ✓ |
+| p2 size | 1048576 扇区 (512.0 MiB) | **1048576** ✓ |
+| span | 1196032 扇区 = 612,368,384 B = **584.0 MiB** | **612,368,384** ✓ |
+
+所以「理论应 139264、实际 147456」这个 8192 扇区的差不是异常，是设计如此。
+**这也解释了为什么 256 MiB 的 p1 会让 p2 从 264 MiB 而不是 256 MiB 开始。**
+
+不想背公式时可以现场算，不用等构建出镜像：
+
+```sh
+python tools/check_image_fit.py --layout 256 3072
+# p1: start=  8192 s ( 4.0 MiB) size=524288 s (256.0 MiB)
+# p2: start=540672 s (264.0 MiB) size=6291456 s (3072.0 MiB)
+# MBR span ends at 3,498,049,536 bytes (3336.0 MiB)
+# NOT boot+root = 3328 MiB -- alignment adds 8.0 MiB
+# VERDICT: FITS - margin 4,293.4 MiB
+```
+
+### 2.1 直接写镜像（推荐，只要有合尺寸的镜像就最省事）
+
+用 Rufus 或 Balena Etcher 把 `openwrt-*-rpi-4-*-factory.img.gz` 写到 U 盘：
+
+- Rufus：选 U 盘 → 选 `.img.gz`（Rufus 支持 gz 直读）→ **DD 模式**
+- 写完后 U 盘上是
+  - p1：FAT32（boot，放 `kernel8.img` / `bootcode.bin` / `dtb` / `overlays`）
+  - p2：Linux（rootfs）
+  - 分区表之后的空间**保持未分区**，不影响使用
+
+**前提**：镜像的 `p1+p2` 必须 ≤ 7,629 MiB。所以（跨度一列是**实测/实算**的
+MBR 末扇区，不是两个分区相加）：
+
+| 镜像的分区配置 | p1+p2 | MBR 实际跨度 | 8 GB U 盘（7,629 MiB） |
 | --- | --- | --- | --- |
-| 8192 MiB | 8448 MiB (8.25 GiB) | 111% | ✗ 写不下 |
-| 4096 MiB | 4352 MiB (4.25 GiB) | 57% | ✓ 可行，余量大 |
-| **3072 MiB** | **3328 MiB (3.25 GiB)** | **44%** | ✓ **推荐**（rootfs 实测 ~100 MiB，3072 足够且留 30 倍余量） |
-| 2048 MiB | 2304 MiB (2.25 GiB) | 30% | ✓ 更省，但装软件包会紧张 |
+| 256 + 8192（主卡新固件） | 8,448 MiB | **8,456 MiB** | ✗ 超出 **826.6 MiB** |
+| 256 + 4096 | 4,352 MiB | 4,360 MiB | ✓ 余 3,269 MiB |
+| **256 + 3072** | **3,328 MiB** | **3,336 MiB** | ✓ 余 4,293 MiB（**推荐**） |
+| 64 + 512（旧固件，本文实测那只） | 576 MiB | 584 MiB | ✓ 余 7,045 MiB，但 p1 只有 64 MiB |
 
-**做法 B（本地构建出小分区镜像）** —— 在本地 OpenWrt 源码树里：
+### 2.2 需要小分区镜像时怎么做（8 GB U 盘专用）
+
+两条路，按你手头有什么选：
+
+**路 A：已经有小分区的镜像 → 直接 2.1 写盘，跳过这一节。**
+
+**路 B：只有主卡固件（p2=8192）→ 要么重新构建小分区镜像，要么改用 2.4 的思路。**
+
+重新构建的做法，在本地 OpenWrt 源码树里：
 
 ```bash
 # 1. 取仓库
@@ -99,20 +163,18 @@ make -j$(nproc) download
 make -j$(nproc)
 ```
 
-产物：`bin/targets/bcm27xx/bcm2711/openwrt-*-rpi-4-*-factory.img.gz`
-此时 p1=256 + p2=3072 = 3328 MiB ≈ 3.25 GiB，8 GB U 盘绰绰有余。
+产物：`bin/targets/bcm27xx/bcm2711/openwrt-*-rpi-4-*-factory.img.gz`，
+p1=256 + p2=3072，两个分区相加 3,328 MiB，**MBR 跨度 3,336 MiB**
+（+8 MiB 对齐，见 2.1a），8 GB 盘（7,629 MiB）余 4,293 MiB，绰绰有余。
 
-> **p2 改小会不会导致 rootfs 装不下？** 不会。本次实测 rootfs 内容约 100 MiB
-> （见 `artifacts/config.buildinfo` 与 squashfs 实际尺寸），3072 MiB 有 30 倍余量。
-> 但要注意：**改小 p2 后，刷回主固件（p2=8192）时分区布局会变化**，
+> **p2 改小会不会导致 rootfs 装不下？** 不会。rootfs 实际内容约 100 MiB，
+> 3072 MiB 有 30 倍余量（见 `artifacts/config.buildinfo` 与 squashfs 实际尺寸）。
+> 但要注意：**刷回主固件（p2=8192）时分区布局会变化**，
 > `sysupgrade` 会提示 `Partition layout has changed`，需交互确认（见第六节末）。
 
-**做法 C（改镜像内部的分区表，最省编译）** —— 用 `ptgen` 或直接
-`parted` 改 `factory.img` 的分区大小，但对新手不友好，且 `gen_rpi_sdcard_img.sh`
-生成的镜像里 p2 是 ext4/squashfs，改小会破坏文件系统。**不推荐**。
-
-> 结论：8 GB U 盘上做救援盘，**做法 B 是唯一可靠的**。
-> 一次编译约 45-75 分钟，产物留着手边，以后刷坏随时重写 U 盘。
+**做法 C（改现成镜像内部的分区表）—— 不推荐**：用 `ptgen`/`parted` 改
+`factory.img` 的分区大小，但 `gen_rpi_sdcard_img.sh` 生成镜像时已按原尺寸
+`dd` 写入内容，改小会破坏 p2 上的 squashfs/ext4 文件系统。
 
 ### 2.3 只放救援最小集（更快，但需自己拼装）
 
@@ -199,7 +261,43 @@ lsusb                        # 应有 0e8d:760c 和/或 0e8d:7612
 dmesg | grep -i mt7601u | tail -20   # 期望 "registering new PHY" 或 wlan 出现
 ```
 
-### 5.3 回到 SD 卡（救援完成）
+### 5.3 用板子上的向导走完整个流程（推荐）
+
+固件里带了一个专门给这件事写的脚本：`usb-rescue-guide`。它做的事就是
+"把当前状态查清楚，然后告诉你下一步敲什么"，**只读优先，不写任何配置**。
+
+```bash
+usb-rescue-guide               # 五步体检 + 下一步建议
+usb-rescue-guide --list        # 只列出 U 盘上可刷的镜像
+usb-rescue-guide --mount       # 探测到 U 盘但没挂载时，帮着挂上
+usb-rescue-guide --flash [IMG] # 调 ota-upgrade --from-usb 真正刷写
+```
+
+五步体检输出的是这五件事，缺哪一步就停在哪儿：
+
+| 步骤 | 查什么 | 没通过时告诉你的下一步 |
+|---|---|---|
+| 1) 从哪儿启动 | `/proc/cmdline` 的 `root=` + `/proc/mounts` 的根设备 | 判断现在跑在 SD / U 盘 / NAND 上 |
+| 2) U 盘有没有认出来 | `/sys/block/sd*` 里 **device 路径落在 `.../usb...`** 的那些 | 给 a~d 四条排查（插口/驱动/供电/固件版本） |
+| 3) 挂上了没有 | `/proc/mounts` 里该分区有没有挂载点 | 给出自动挂 / 手动挂两条命令 |
+| 4) 有没有可刷的镜像 | 固定目录里 `*sysupgrade*.img[.gz]` / `*factory*.img[.gz]` | 告诉你要放哪种文件、Rufus 用 DD 模式 |
+| 5) 无线起来了吗 | `/sys/class/ieee80211` + `iw dev` + 非 lo/eth 接口的 operstate | 指向 `logread` / `/etc/wifi-sta.conf` |
+
+几个刻意做的选择，都对应过一个真实的坑：
+
+- **按 USB 总线判定盘，不看设备名。** 判据是
+  `readlink -f /sys/block/sda/device` 的结果落在 `*/usb*` 路径下。
+  板子上 SD 卡是 `mmcblk0`、U 盘是 `sda`，但换台机器 `sda` 可能就是内置
+  盘 —— 只按名字猜会把固件刷到不该刷的地方。
+- **不依赖 `lsblk`。** 精简镜像里常常没有它，分区列表直接用
+  `/sys/block/<dev>/<dev>*/partition` 读。
+- **不用 `set -e`。** 这一条是用 shell 语义实测出来的：POSIX 规定
+  `x=$(cmd)` 的退出码等于 `cmd` 的退出码，所以设备刚拔掉时
+  `cat /sys/block/sda/size` 返回 1，`set -e` 会让脚本**在这一行静默
+  终止** —— 而"设备刚拔掉"恰恰是最需要它开口说话的时刻。脚本里
+  只开 `set -u`，所有取值赋值都带 `|| true` 并显式判空。
+
+### 5.4 回到 SD 卡（救援完成）
 
 ```bash
 # 断电 → 拔出 U 盘 → 插回（已修好的）SD 卡 → 上电
@@ -207,16 +305,32 @@ dmesg | grep -i mt7601u | tail -20   # 期望 "registering new PHY" 或 wlan 出
 
 ---
 
-## 六、这张救援盘不能做的事（明确边界）
+## 六、这张救援盘能做什么、不能做什么
 
-- **不能刷写 SD 卡**：RPi4B 没有把 U 盘镜像写回 SD 的能力（SD 卡槽不是可写块设备）
-  —— 除非板上另接 USB 读卡器。救援盘的作用是"让板子活着并联网"，
-  修 SD 卡要靠联网后用 `sysupgrade` 或重新烧卡。
-- **不能救 SD 卡物理损坏**：卡坏了必须换卡。
-- **p1 从 64 MiB 变 256 MiB 后，SD 卡的 p2 起始扇区会整体后移**：
-  旧固件上做 `sysupgrade` 会提示 `Partition layout has changed. Full image
-  will be written.` 且 **Abort 默认是 YES**，必须交互输入 `n`
-  （或加 `-F` 强制、或 `printf 'n\n' | sysupgrade ...`）。这一点见 `docs/PARTITION.md`。
+**能做的事（这是它存在的意义）：**
+
+- **让板子活着并联网。** U 盘里烧的是一个完整的 OpenWRT（不是裸内核），
+  起来之后板载 `brcmfmac` 和 USB 网卡（`0e8d:760c` / `0e8d:7612`）按正常
+  流程驱动，`wifi-sta-failover` 会去连 `/etc/wifi-sta.conf` 里的候选热点。
+  网络一通，后面所有事都能做了。
+- **刷写板子的内部闪存。** 注意这句话的准确含义：`ota-upgrade --from-usb`
+  把 **U 盘上的镜像文件**读出来，写进**板子的 MMC/SPI 闪存**。它不会去
+  写 U 盘本身。
+
+**明确做不到的事：**
+
+- **不能把镜像写回那张 SD 卡。** RPi4B 的 SD 卡槽在运行期不是一个普通
+  可写块设备（Uboot/启动链占着它），所以"从 U 盘启动、顺手把镜像写回
+  SD 卡"这条路不成立。SD 卡上的系统坏了，要么联网 `sysupgrade`，要么
+  在 PC 上重新烧卡。板子上若另接 USB 读卡器，那是另一回事（等于多一块
+  `sd*` 设备，此时**务必确认你要写的是哪一个**）。
+- **不能救物理损坏的 SD 卡。** 卡坏了只能换。
+- **不解决"分区表变了"这件事本身。** p1 从 64 MiB 变 256 MiB 后 SD 卡的
+  p2 起始扇区整体后移，旧固件上做 `sysupgrade` 会提示
+  `Partition layout has changed. Full image will be written.` 且 **Abort
+  是默认答案**。这就是 `ota-upgrade` 里那句
+  `printf 'n\n' | sysupgrade -v` 存在的原因 —— 不喂这个 `n` 等于什么都没刷。
+  细节见 `docs/PARTITION.md`。
 
 ---
 
@@ -224,7 +338,7 @@ dmesg | grep -i mt7601u | tail -20   # 期望 "registering new PHY" 或 wlan 出
 
 制作前：
 
-- [ ] U 盘容量 ≥ 3.5 GiB（做法 B 下 p1+p2 = 3328 MiB）
+- [ ] U 盘容量 ≥ 3.5 GiB（做法 B 下 p1+p2 相加 3,328 MiB，MBR 跨度 3,336 MiB）
 - [ ] U 盘里没有需要保留的数据（**写盘会全盘擦除**）
 - [ ] 已确认镜像变体是 **squashfs-factory**（不是 ext4、不是 sysupgrade）
 - [ ] `.config` 里 `TARGET_KERNEL_PARTSIZE=256`、`TARGET_ROOTFS_PARTSIZE=3072`
