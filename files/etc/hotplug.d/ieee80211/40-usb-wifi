@@ -1,0 +1,41 @@
+#!/bin/sh
+# /etc/hotplug.d/ieee80211/40-usb-wifi
+#
+# Fires when cfg80211 registers a wiphy -- i.e. after the USB driver has probed
+# successfully and /sys/class/ieee80211/<phy> now exists. This is the only
+# reliable point at which an `option path` can be derived.
+#
+# Ordering note: OpenWrt ships /etc/hotplug.d/ieee80211/10-wifi-detect, which
+# runs `/sbin/wifi config` (refresh /etc/board.json) on `add`. Scripts in the
+# same directory run in filename order, so 10-* runs before this file and
+# board.json is already up to date when we get here. We do not depend on that
+# for correctness -- path comes from `iwinfo nl80211 path <phy>` directly, not
+# from board.json -- but it keeps LuCI consistent.
+
+[ -f /lib/usb-wifi.sh ] && . /lib/usb-wifi.sh || exit 0
+
+case "${ACTION:-}" in
+add)
+	# DEVTYPE/PHYNAME are not guaranteed across kernel versions; identify the
+	# device from sysfs instead of trusting the uevent variables.
+	phy="${PHYNAME:-}"
+	if [ -z "$phy" ]; then
+		# Pick whichever supported dongle actually has a phy right now -- this
+		# also survives phy renames/unregister+register during a re-enumeration.
+		for p in $(uw_phys_for_vidpid "${USB_WIFI_VID}:${USB_WIFI_PID_AP}") \
+			 $(uw_phys_for_vidpid "${USB_WIFI_VID}:${USB_WIFI_PID_STA}"); do
+			phy="$p"
+			break
+		done
+	fi
+	[ -n "$phy" ] || phy='?'
+	uw_log "ieee80211-add phy=${phy} devtype=${DEVTYPE:-?}"
+	uw_reconcile "ieee80211-add"
+	;;
+remove)
+	uw_log "ieee80211-remove phy=${PHYNAME:-?}"
+	uw_reconcile "ieee80211-remove"
+	;;
+esac
+
+exit 0

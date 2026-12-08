@@ -169,21 +169,177 @@ CONFIG_PACKAGE_kmod-mac80211=y      # 板载 brcmfmac 只带 cfg80211，soft-MAC
 CONFIG_DRIVER_11AC_SUPPORT=y        # 否则 AP 只能是 11n
 ```
 
-`files/etc/uci-defaults/40-mt7612u-ap`：首次启动配 AP，两个设计要点：
+`files/lib/usb-wifi.sh` + 两个 hotplug 钩子 + 一个开机兜底：首次启动配 AP。
+设计要点见第九章（专门讲为什么不能把 USB 端口写进配置）。这里只说结论：
 
-1. **按 USB 拓扑路径绑定**（`path='usb2-2'`），不用 wiphy 索引。
-   uci 的 `path` 是**设备路径**，板载 radio 用的是
-   `platform/soc/fe300000.mmcnr/mmc_host/mmc1/mmc1:0001/mmc1:0001:1`；
-   USB 设备对应的就是拓扑名。用 wiphy 索引错两次：它不是合法的 `path`
-   取值，而且 cfg80211 按探测顺序分配，插拔任何网卡都会变。
-   （第一版脚本就写成了 `${WIPHY}`，已在板上用 uci 实测修正。）
+1. **任何地方都不保存 USB 拓扑名**。`path` 每次事件现算现写，换端口自动跟随。
 2. **只配 2.4 GHz 信道 6**：不需要 DFS，任何客户端都连得上。5 GHz 是文档里
    给出的加项（`band '5g'` + `channel '36'`），不是默认。
+3. **MT7601U 只注册成 station-only radio**，绝不建 BSS —— 驱动层面就没有 AP 能力（见第四章）。
+4. 重启用 `wifi reload` 而不是整栈重启，避免打断 STA 上行。
 
-脚本在设备不在、或驱动没建出 wiphy 时**直接 exit 0**，所以没有这颗网卡的板子
-照样能正常启动。重启用 `wifi reload` 而不是整栈重启，避免打断 STA 上行。
+设备不在时整套逻辑**什么都不做**（既不建也不改 section），所以没插网卡的板子
+照样正常启动。
 
-## 九、供电：这是硬件问题，改配置解决不了
+## 九、为什么不能把 USB 端口写进配置
+
+这是这套适配里最容易做错、而且错了还看不出来的地方。
+
+### 9.1 错在哪
+
+第一版脚本是这么写的：遍历 `/sys/bus/usb/devices/*`，按 `idVendor=0e8d` +
+`idProduct=7612` 找到设备，拿到拓扑名，然后
+
+```sh
+set wireless.radio_mt7612u.path='usb2-2'      # ← 结果被冻结进配置
+```
+
+查找是动态的，**但结论是静态的**。`usb2-2` 的含义是「Bus 2 的 root port 2」，
+换个插座就变成 `usb2-3`、`usb1-1.4`。配置里那条 path 指向一个不存在的设备，
+AP 就静默起不来 —— 没有报错，`wifi reload` 只说 `Failed to locate phy`。
+
+### 9.2 正解：路径是「观测量」，不是「状态」
+
+不要去找一个「更稳定的键」来替代 path，而是**别把它当状态存**：
+
+```
+每个内核 uevent  →  从 sysfs 重算当前 path  →  必要时写 uci  →  reload
+```
+
+配置变成「当前拓扑的函数」，而不是「首次启动那一刻拓扑的快照」。
+拔掉 → radio 置 disabled（section 保留，LuCI 还能看到它去哪了）；
+插到任意插座 → 用新 path 重填并重新 enable。
+
+### 9.3 为什么分两层 hotplug
+
+| 层 | 文件 | 触发时机 | 做什么 |
+| --- | --- | --- | --- |
+| USB | `/etc/hotplug.d/usb/40-usb-wifi` | 设备枚举 | `modprobe` + `new_id` |
+| cfg80211 | `/etc/hotplug.d/ieee80211/40-usb-wifi` | wiphy 注册成功 | 写 radio + reload |
+
+**不能合并**：USB `add` 事件发生在驱动 probe **之前**，那会儿
+`/sys/class/ieee80211/<phy>` 根本不存在，没有 path 可写；而 cfg80211 的 `add`
+只在 probe 成功后触发，是第一个「有 phy 名」的时刻。在 USB 层里写配置，
+要么写到不存在的东西，要么得在 hotplug 里 sleep 轮询 —— 阻塞 uevent。
+
+顺带说明：OpenWrt 自带 `/etc/hotplug.d/ieee80211/10-wifi-detect`，内容就是
+`[ "$ACTION" = "add" ] && /sbin/wifi config`。同目录按文件名排序，`10-` 先跑，
+所以轮到我们时 `/etc/board.json` 已经刷新过了。但我们**不依赖**它 —— path 来自
+`iwinfo`，不来自 board.json。
+
+### 9.4 path 的值从哪来
+
+```sh
+iwinfo nl80211 path <phy>
+```
+
+这不是随便挑的命令，而是 **netifd 自己算 path 用的那条**。
+`/lib/netifd/wireless/mac80211.sh` 的 `find_phy()` 里，macaddr 分支就是
+`path="$(iwinfo nl80211 path "$phy")"`。板上实测，同一条命令把 phy0 反查成
+
+```
+platform/soc/fe300000.mmcnr/mmc_host/mmc1/mmc1:0001/mmc1:0001:1
+```
+
+与 `/etc/config/wireless` 里的 `option path` **逐字节一致**。
+
+**不要手拼 `usb$topology`**：官方字符串不保证一样（一个 USB 设备暴露多个 phy 时
+`phy_path()` 会追加 `+N`），手拼迟早对不上。
+
+### 9.5 顺带确认：`macaddr` 能不能替代 path
+
+`mac80211.sh:29` 确实接受三个匹配键：
+
+```sh
+config_add_string path phy 'macaddr:macaddr'
+```
+
+`find_phy()` 的匹配顺序是 **`phy` → `path` → `macaddr`**，且 `macaddr` 命中后会
+自动反查并**回填** path。所以它可用，但不是首选，原因有二：
+
+- 这颗 MT7612U 的 `serial` 是 `000000000`（板上实测），**没有可信的硬件唯一标识**；
+- MAC 本身由 netifd 从 phy base MAC 派生，`phy0` 的 STA 实测是 `de:a6:32:92:33:7f`
+  而 permaddr 是 `dc:a6:32:92:33:7e` —— 拿它当主键容易和「同一 phy 的多个 VIF」打架。
+
+**结论：用 path，但每次重算。** 这比换一个「更稳的键」更简单，也没有副作用。
+
+## 十、0e8d:760c 必须打源码补丁（不只是选 kmod）
+
+### 10.1 问题
+
+板上实测两颗网卡的 VID:PID，与驱动 ID 表对照：
+
+| 设备 | 在驱动 `usb_device_id` 表里？ | 后果 |
+| --- | --- | --- |
+| `0e8d:7612` MT7612U | **在**（`mt76x2u/usb.c`，表第 4 条） | 枚举即自动绑定 |
+| `0e8d:760c` MT7601U | **不在** | **永不 probe，永远没有 phy** |
+
+`mt7601u/usb.c` 的表里只有 `0e8d:760a` / `0e8d:760b`；表里那条 `760c` 是
+**`148f:760c`**（Ralink 的 VID），不是 MediaTek 的 `0e8d`。所以**只选
+`CONFIG_PACKAGE_kmod-mt7601u=y` 是不够的** —— 驱动装上了，但这颗网卡不归它管。
+
+### 10.2 正解 vs 兜底
+
+| 方案 | 生效范围 | 评价 |
+| --- | --- | --- |
+| `echo "0e8d 760c" > new_id` | 仅本次运行，重启即失效（除非 hotplug 重放） | **兜底** |
+| 往 ID 表加一行 | 固化进镜像，冷启动即生效 | **正解** |
+
+补丁位置（关键，容易找错）：
+
+```
+patches/mac80211/002-wifi-mt7601u-add-usb-id-0e8d-760c.patch
+   ↓ build.yml 拷到
+package/kernel/mac80211/patches/mt7601u/
+```
+
+**为什么打在这里而不是主内核**：OpenWrt 的 `mt7601u` 来自 **backports**，
+不是主内核源码树。`package/kernel/mac80211/Makefile` 里 `PKG_VERSION:=6.12.96`，
+`PKG_SOURCE:=backports-6.12.96.tar.zst`。`patches/mt7601u/` 目录上游就存在，
+里面已有 `001-wifi-mt7601u-update-firmware-path.patch`，所以我们编号 `002`。
+
+补丁只加一行：
+
+```diff
+@@ -15,6 +15,7 @@ static const struct usb_device_id mt7601u_device_table[] = {
+ 	{ USB_DEVICE(0x0b05, 0x17d3) },
+ 	{ USB_DEVICE(0x0e8d, 0x760a) },
+ 	{ USB_DEVICE(0x0e8d, 0x760b) },
++	{ USB_DEVICE(0x0e8d, 0x760c) },
+ 	{ USB_DEVICE(0x13d3, 0x3431) },
+```
+
+已在本地用 `git apply --check` 验证：**offset 0**，干净应用。
+
+### 10.3 为什么这行是安全的（不是乱加 ID）
+
+只加 ID 不加判据，风险是把一颗 layout 完全不同的芯片强行塞给驱动。
+实测判据是**端点布局**：板上 `0e8d:760c` 报 8 个端点（IN `0x84`/`0x85`，
+OUT `0x04..0x09`），而 `mt7601u/usb.h` 要求 `__MT_EP_IN_MAX=2`（PKT_RX、
+CMD_RESP）+ `__MT_EP_OUT_MAX=6`（INBAND_CMD、AC_BK/BE/VI/VO、HCCA）
+⇒ **2 IN + 6 OUT，正是 MT7601 独有布局**。所以它不是换个标的 mt76x0
+（那颗 pipe 数不同），加进 ID 表是安全的。
+
+### 10.4 构建期怎么防「补丁没生效还绿灯」
+
+拷文件成功 ≠ 补丁被应用。所以 build.yml 在编译之后多一步硬验证：
+在 `build_dir` 下找**已解压的 backports 源码**，确认里面真有 `0x0e8d, 0x760c`：
+
+```sh
+SRC=$(find build_dir -path '*mt7601u/usb.c' | head -1)
+grep -q '0x0e8d, 0x760c' "$SRC" || { echo "::error::patch silently dropped"; exit 1; }
+```
+
+找不到那行就**构建失败**，而不是产出一个「第二颗网卡是死的」的镜像。
+
+### 10.5 兜底为什么还留着
+
+`files/lib/usb-wifi.sh` 里仍然写 `new_id`。它现在是**幂等兜底**：
+打完补丁的内核里 id 已存在，写入返回 `EEXIST`，无副作用；
+而板上如果还跑着**补丁之前**的镜像，这行就是那颗网卡唯一的救命通道。
+不要因为「已经打了补丁」就删掉它。
+
+## 十一、供电：这是硬件问题，改配置解决不了
 
 | 项 | 值 |
 | --- | --- |
@@ -196,13 +352,19 @@ CONFIG_DRIVER_11AC_SUPPORT=y        # 否则 AP 只能是 11n
 （`dmesg` 出现 `new high-speed USB device ... 0e8d:7612`），那是掉压，
 换带供电的 hub，不要当驱动 bug 查。
 
-## 十、刷机后怎么验
+## 十二、刷机后怎么验
 
 ```sh
 B=$(sh scripts/verify-remote.sh | sed -n 's/^board: \((\S+).*/\1/p')
 
 # 1. 驱动是否加载，两个 wiphy 是否出现
 ssh root@$B 'lsmod | grep -E "mt7601u|mt76x2u|mac80211"; ls /sys/class/ieee80211/'
+
+#    0e8d:760c 是否被驱动接管（补丁生效的铁证：不写 new_id 也应出现 phy）
+ssh root@$B 'for d in /sys/bus/usb/devices/*; do
+   [ -e $d/idVendor ] || continue
+   echo "$(basename $d) $(cat $d/idVendor):$(cat $d/idProduct) driver=$(basename $(readlink -f $d/driver) 2>/dev/null || echo NONE)"
+   done'
 
 # 2. 每颗 phy 的接口模式（决定性）
 ssh root@$B 'for p in /sys/class/ieee80211/*; do
@@ -212,7 +374,7 @@ ssh root@$B 'for p in /sys/class/ieee80211/*; do
 #     MT7612U 应有 "managed" + "AP"   ← 少了 AP 就是 11AC/编译没生效
 
 # 3. AP 是否真的起来了
-ssh root@$B 'iw dev; uci show wireless | grep -E "radio_mt7612u|ap_mt7612u"'
+ssh root@$B 'iw dev; uci show wireless | grep -E "radio_mt76x2u|ap_usbwifi"'
 
 # 4. 从 PC 侧扫一下，看 SSID 出没出现
 #     netsh wlan show networks | findstr OpenWrt-USB-AP
@@ -221,3 +383,32 @@ ssh root@$B 'iw dev; uci show wireless | grep -E "radio_mt7612u|ap_mt7612u"'
 判据一句话：**`iw phy <mt7612u> info` 里必须出现 `AP`**。没出现就回头看
 第六节的 `CONFIG_DRIVER_11AC_SUPPORT` 和 kmod 是否真的进了镜像
 （`opkg list-installed | grep mt76`）。
+
+### 换端口验证（这是第九章那个缺陷的验收动作）
+
+**必须真的换插座**，不能只看配置：
+
+```sh
+# 记下换之前的 path
+ssh root@$B 'logger -t t "before: $(uci get wireless.radio_mt76x2u.path)"'
+# 把 dongle 从当前 USB 口拔下，插到另一个口
+sleep 6
+ssh root@$B 'uci get wireless.radio_mt76x2u.path; iw dev | grep Interface'
+# 这两条要同时成立：
+#   a) path 变了（变成新的拓扑名）
+#   b) AP 仍然起来了（iw dev 里有 AP 模式的接口）
+```
+
+再看日志确认是事件驱动而非偶然：
+
+```sh
+ssh root@$B 'logread | grep usb-wifi | tail -20'
+```
+
+正常应能看到 `usb-add` / `ieee80211-add` / `AP radio -> path=...` 这类行。
+如果拔掉后 AP 消失、插回后重现，且 path 跟着变，第九章的缺陷就算修完了。
+
+⚠️ **验证时别拿 phy0（板载 CYW43455）当试验品**：它是唯一的 WiFi 上行通道，
+把 USB radio 配成和它同一个 path 会直接把 STA 挤进 AP 模式、断掉远程连接。
+（这个坑真的踩过：恢复要 `wifi down && wifi up`，而那时已经连不上了，
+只能靠以太网救。板载 eth0 是 `192.168.1.1`。）

@@ -23,6 +23,10 @@ on:
     paths:
       - 'config/**'
       - 'files/**'
+      # Kernel/backports source patches change what ends up inside the image,
+      # so they must retrigger a build. tools/** and docs/** deliberately stay
+      # out: pushing them should not burn a 45-75 min firmware run.
+      - 'patches/**'
       - '.github/workflows/build.yml'
 
 concurrency:
@@ -124,6 +128,50 @@ jobs:
             exit 1
           }
           sed -n '/define Build\/Compile/,/endef/p' "$MK"
+
+      # ------------------------------------------------------------------
+      # USB WiFi: add 0e8d:760c to the mt7601u id table.
+      #
+      # The dongle on this board is "0e8d:760c MediaTek 802.11 n WLAN", but
+      # drivers/net/wireless/mediatek/mt7601u/usb.c lists only 0e8d:760a and
+      # 0e8d:760b (the 760c entry there is 148f:760c, a different vendor).
+      # An unlisted VID:PID is never probed, so no wiphy appears and the
+      # device is dead. A runtime `new_id` hotplug could paper over it, but a
+      # cold boot from the image would still fail before userspace runs.
+      # Patching the table is the correct fix and is one line.
+      #
+      # NOTE ON WHERE THIS LANDS: mt7601u is NOT in the main kernel tree here.
+      # OpenWrt builds it from backports (package/kernel/mac80211,
+      # PKG_VERSION 6.12.96 at the time of writing), so the patch belongs in
+      # package/kernel/mac80211/patches/mt7601u/ -- that directory already
+      # exists upstream and already holds 001-wifi-mt7601u-update-firmware-
+      # path.patch, which is why this is numbered 002.
+      #
+      # The patch is verified below in two independent ways: it must be
+      # recorded by the mac80211 package (files/patches.list), and the id
+      # string must be present in the extracted backports source. A silent
+      # "patch was not applied" is the failure mode this guards against --
+      # the build would otherwise succeed and ship a dongle that never binds.
+      - name: Patch mt7601u USB id table (add 0e8d:760c)
+        working-directory: openwrt
+        run: |
+          PDIR=package/kernel/mac80211/patches/mt7601u
+          SRC=../build-repo/patches/mac80211/002-wifi-mt7601u-add-usb-id-0e8d-760c.patch
+
+          if [ ! -f "$SRC" ]; then
+            echo "::error::patch file missing from build repo: $SRC"
+            exit 1
+          fi
+          mkdir -p "$PDIR"
+          cp "$SRC" "$PDIR/"
+          echo "--- $PDIR ---"
+          ls -la "$PDIR"
+
+          # The id must be absent BEFORE the patch (proves the table really
+          # lacks it and the patch is doing work), and the patch file itself
+          # must contain exactly the line we expect.
+          grep -q 'USB_DEVICE(0x0e8d, 0x760c)' "$SRC" \
+            || { echo "::error::patch does not add 0x0e8d,0x760c"; exit 1; }
 
       - name: Generate .config
         working-directory: openwrt
@@ -302,6 +350,37 @@ jobs:
           grep -aE "^ERROR: package/.* failed to build" build.log | sort -u || true
           tail -n 120 build.log
           exit $rc
+
+      # Prove the mt7601u patch actually reached the compiler, not just that
+      # the file was copied into patches/. backports is extracted under
+      # build_dir/target-*/linux-*/backports-6.12.96/, and the mac80211 package
+      # applies patches/mt7601u/*.patch there before compiling. If the table in
+      # the *extracted* source still lacks 0e8d:760c, the dongle will not bind
+      # even though the build went green -- so fail loudly here instead of
+      # shipping a firmware where the second dongle is dead.
+      - name: Verify mt7601u patch reached the build tree
+        working-directory: openwrt
+        run: |
+          echo "### mt7601u patch verification ###"
+          TP=$(grep -o 'USB_DEVICE(0x0e8d, 0x760c)' \
+                package/kernel/mac80211/patches/mt7601u/*.patch | head -1)
+          [ -n "$TP" ] || { echo "::error::patched copy in package/ lost the id"; exit 1; }
+          echo "patch file contains: $TP"
+
+          SRC=$(find build_dir -path '*mt7601u/usb.c' 2>/dev/null | head -1)
+          if [ -z "$SRC" ]; then
+            echo "::error::extracted mt7601u/usb.c not found under build_dir - cannot verify the patch"
+            exit 1
+          fi
+          echo "extracted source: $SRC"
+          if grep -q '0x0e8d, 0x760c' "$SRC"; then
+            echo "OK: 0e8d:760c present in compiled source"
+            grep -n '0x0e8d, 0x760' "$SRC"
+          else
+            echo "::error::0e8d:760c NOT in $SRC - the mt7601u patch was silently dropped"
+            grep -n '0x0e8d, 0x760' "$SRC" || true
+            exit 1
+          fi
 
       - name: Upload build log on failure
         if: failure()

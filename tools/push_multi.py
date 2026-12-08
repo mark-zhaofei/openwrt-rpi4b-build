@@ -31,6 +31,16 @@ MANIFEST = {
     "files/etc/banner": ("files/etc/banner", "100644"),
     "files/etc/uci-defaults/21-fix-kenzok8-feed": ("files/etc/uci-defaults/21-fix-kenzok8-feed", "100644"),
     "files/etc/uci-defaults/40-mt7612u-ap": ("files/etc/uci-defaults/40-mt7612u-ap", "100644"),
+    # --- USB WiFi, event-driven (no stored USB topology names) ------------
+    # /lib/usb-wifi.sh is sourced by the two hotplug hooks below and by the
+    # uci-defaults fallback. mode 100644 on the .sh is intentional: it is only
+    # ever `.`-sourced, never exec'd directly.
+    "files/lib/usb-wifi.sh": ("files/lib/usb-wifi.sh", "100644"),
+    "files/etc/hotplug.d/usb/40-usb-wifi": ("files/etc/hotplug.d/usb/40-usb-wifi", "100644"),
+    "files/etc/hotplug.d/ieee80211/40-usb-wifi": ("files/etc/hotplug.d/ieee80211/40-usb-wifi", "100644"),
+    # --- source patch for 0e8d:760c (see build.yml "Patch mt7601u") ------
+    "patches/mac80211/002-wifi-mt7601u-add-usb-id-0e8d-760c.patch":
+        ("patches/mac80211/002-wifi-mt7601u-add-usb-id-0e8d-760c.patch", "100644"),
     ".github/workflows/build.yml": ("staging/build.yml", "100644"),
     "files/etc/uci-defaults/99-wifi-apsta": ("files/etc/uci-defaults/99-wifi-apsta", "100644"),
     "files/etc/uci-defaults/98-debug-access": ("files/etc/uci-defaults/98-debug-access", "100755"),

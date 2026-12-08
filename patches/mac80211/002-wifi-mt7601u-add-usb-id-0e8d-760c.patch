@@ -1,0 +1,41 @@
+From: Zhao Fei <zhaofei@fibocom.com>
+Subject: [PATCH] wifi: mt7601u: add USB ID 0e8d:760c
+
+The MediaTek 802.11n WLAN stick on this board enumerates as 0e8d:760c:
+
+    Bus 001 Device 003: ID 0e8d:760c MediaTek Inc. 802.11 n WLAN
+
+The driver's usb_device_id table lists 0e8d:760a and 0e8d:760b, plus
+148f:760c (Ralink vendor id), but not 0e8d:760c. The device therefore
+never binds, no wiphy appears, and it is unusable out of the box.
+
+Runtime workaround was `echo "0e8d 760c" > new_id`, but that requires a
+hotplug rule to survive reboots and does not help a cold boot where the
+module is loaded from the image. Adding the id properly is a one-line
+change and makes the driver bind on enumeration like every other listed
+device.
+
+Verified on the actual dongle: after binding, the end-point layout
+matches what mt7601u requires (2 IN + 6 OUT, see usb.h
+__MT_EP_IN_MAX/__MT_EP_OUT_MAX), so the generic id entry is safe -- this
+is not a rebadged mt76x0, which would have a different pipe count.
+
+Note the interface is still STATION-ONLY; see mt7601u/init.c which sets
+wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION). This patch only
+makes the hardware reachable, it does not claim AP support.
+
+Signed-off-by: Zhao Fei <zhaofei@fibocom.com>
+---
+ drivers/net/wireless/mediatek/mt7601u/usb.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+--- a/drivers/net/wireless/mediatek/mt7601u/usb.c
++++ b/drivers/net/wireless/mediatek/mt7601u/usb.c
+@@ -15,6 +15,7 @@ static const struct usb_device_id mt7601u_device_table[] = {
+ 	{ USB_DEVICE(0x0b05, 0x17d3) },
+ 	{ USB_DEVICE(0x0e8d, 0x760a) },
+ 	{ USB_DEVICE(0x0e8d, 0x760b) },
++	{ USB_DEVICE(0x0e8d, 0x760c) },
+ 	{ USB_DEVICE(0x13d3, 0x3431) },
+ 	{ USB_DEVICE(0x13d3, 0x3434) },
+ 	{ USB_DEVICE(0x148f, 0x7601) },

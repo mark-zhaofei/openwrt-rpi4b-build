@@ -287,6 +287,26 @@ CONFIG_PACKAGE_luci-theme-bootstrap=y
 #                    -> kmod-mt76-core, kmod-mt76x02-common, kmod-mt76-usb
 # All of these are selected by the two CONFIG_PACKAGE_ lines below; the
 # intermediate -common/-usb packages are HIDDEN and must not be listed here.
+#
+# SOURCE PATCH NOTE (important, and it is not optional):
+# kmod-mt76x2u binds 0e8d:7612 out of the box -- that id IS in
+# mt76x2u_device_table[]. kmod-mt7601u does NOT: its table lists
+# 0e8d:760a / 0e8d:760b only, and the 760c row there is 148f:760c
+# (Ralink vendor id). So the installed dongle (0e8d:760c) never binds and
+# never produces a wiphy. Selecting the kmod alone is therefore NOT enough.
+#
+#   patches/mac80211/002-wifi-mt7601u-add-usb-id-0e8d-760c.patch
+#   -> copied to package/kernel/mac80211/patches/mt7601u/ by build.yml
+#   -> verified after the build against the extracted backports source
+#
+# mt7601u is built from backports (package/kernel/mac80211, PKG_VERSION
+# 6.12.96), not from the main kernel tree, which is why the patch goes into
+# the mac80211 package and why it is numbered 002 (001 is upstream's
+# firmware-path patch).
+#
+# The runtime hotplug still injects `new_id` as a belt-and-braces fallback:
+# it is a no-op on a patched kernel (the id is already known) and it rescues
+# a board that was flashed with an older image.
 CONFIG_PACKAGE_kmod-mt7601u=y
 CONFIG_PACKAGE_kmod-mt76x2u=y
 

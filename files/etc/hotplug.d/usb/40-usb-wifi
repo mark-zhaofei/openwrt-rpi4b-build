@@ -1,0 +1,49 @@
+#!/bin/sh
+# /etc/hotplug.d/usb/40-usb-wifi
+#
+# Kernel uevent handler for USB VID:PID. This is the layer that owns *driver*
+# state only, and deliberately does not touch uci.
+#
+# WHY THE TWO-LAYER SPLIT
+# ---------------------
+# A USB `add` event fires when the device enumerates -- which is BEFORE the
+# driver has probed it, so /sys/class/ieee80211/<phy> does not exist yet and
+# there is nothing to write an `option path` from. Conversely the cfg80211
+# `add` event (wiphy registered) fires only after probe succeeded, and it is the
+# earliest moment a phy name exists. So:
+#
+#   /etc/hotplug.d/usb/40-usb-wifi        <- load module, inject new_id
+#   /etc/hotplug.d/ieee80211/40-usb-wifi  <- write radio section, wifi reload
+#
+# Trying to do both here would mean either writing a path before a phy exists
+# (impossible) or sleeping/polling in a hotplug handler (blocking udev).
+#
+# On `remove` this only logs. Deprovisioning is done by the ieee80211 handler
+# (which sees the phy disappear) and by the reconcile in uci-defaults -- a USB
+# remove can also fire for a transient re-enumeration, so disabling the radio
+# here would flap the AP on every reset of the dongle.
+
+[ -f /lib/usb-wifi.sh ] && . /lib/usb-wifi.sh || exit 0
+
+# PRODUCT is "vid/pid/bcdDevice" in hex, no 0x prefixes: 0e8d/7612/100
+VIDPID=$(echo "${PRODUCT:-}" | cut -d/ -f1,2 | tr 'A-F' 'a-f' | tr '/' ':')
+[ -n "$VIDPID" ] || exit 0
+
+case "$VIDPID" in
+0e8d:7612|0e8d:760c) ;;
+*) exit 0 ;;
+esac
+
+case "${ACTION:-}" in
+add)
+	uw_ensure_driver "$VIDPID"
+	# The phy may or may not exist yet; reconciling here is harmless and it
+	# closes the gap when the driver was already loaded and probe was instant.
+	uw_reconcile "usb-add ${VIDPID}"
+	;;
+remove)
+	uw_log "usb-remove ${VIDPID} (radio handled by ieee80211/reconcile)"
+	;;
+esac
+
+exit 0
