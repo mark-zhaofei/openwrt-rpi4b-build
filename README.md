@@ -16,8 +16,15 @@
 | WiFi 模式 | **STA-only（默认，稳定）**。AP 为可选模式，默认关闭——CYW43455 无法稳定并发 AP+STA，详见 `docs/WIFI.md` |
 | WiFi AP（可选） | SSID `OpenWRT-RPi4B` / 密码 `12345678`，桥入 LAN（192.168.1.0/24），启用前必须先禁用 STA |
 | WiFi STA（默认） | 自动连接上级热点（wwan，DHCP），**双频自适应（优先 5 GHz）**，多热点按优先级自动切换 |
+| WiFi AP（USB，可选） | MT7612U（`0e8d:7612`）802.11ac 2x2，2.4 GHz 信道 6，SSID `OpenWrt-USB-AP`／密码 `openwrt2026`；**与 STA 上行互不干扰**，详见 `docs/USB-WIFI.md` |
+| USB WiFi 另一颗 | MT7601U（`0e8d:760c`）802.11n，**驱动层不支持 AP**，只能做 STA／抓包 |
 | STA 候选 | `mark-test`/`87654321`（优先）、`Xiaomi_hn1001`/`hnzf1007.`（备用） |
 | 镜像 | `*-sdcard.img.gz`（完整 SD 卡）、`*-sysupgrade.img.gz`（升级） |
+
+> **两颗 USB 网卡的驱动是编进固件的，不能 `opkg install`**：官方 kmod feed
+> 全部 pin 在 `kernel = 6.6.144~f99b5a30…`，而本固件是自建、kernel 指纹为
+> `a26acad5…`，整条依赖链都会被判 `incompatible with the architectures configured`。
+> 原因、证据与验证命令见 **`docs/USB-WIFI.md`**。
 
 ## 远程调试访问方式（开箱即用）
 
