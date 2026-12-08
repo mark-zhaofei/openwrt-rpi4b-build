@@ -322,15 +322,40 @@ CMD_RESP）+ `__MT_EP_OUT_MAX=6`（INBAND_CMD、AC_BK/BE/VI/VO、HCCA）
 
 ### 10.4 构建期怎么防「补丁没生效还绿灯」
 
-拷文件成功 ≠ 补丁被应用。所以 build.yml 在编译之后多一步硬验证：
-在 `build_dir` 下找**已解压的 backports 源码**，确认里面真有 `0x0e8d, 0x760c`：
+拷文件成功 ≠ 补丁被应用。所以 build.yml 在编译之后多一步硬验证。
+
+**这一步曾经写错过，写法本身会误报，务必不要改回去。** 早期版本是：
 
 ```sh
+# 错的，别用
 SRC=$(find build_dir -path '*mt7601u/usb.c' | head -1)
 grep -q '0x0e8d, 0x760c' "$SRC" || { echo "::error::patch silently dropped"; exit 1; }
 ```
 
-找不到那行就**构建失败**，而不是产出一个「第二颗网卡是死的」的镜像。
+问题在于 `find build_dir -path '*mt7601u/usb.c' | head -1` 命中的**不是**
+backports 树里的那份，而是内核树里的原版副本，本 target 实测路径：
+
+```
+build_dir/target-aarch64_cortex-a72_musl/linux-bcm27xx_bcm2711/linux-6.6.144/drivers/net/wireless/mediatek/mt7601u/usb.c
+```
+
+补丁打在 backports（`build_dir/.../backports-6.12.96/`）树上，内核树那份
+**永远不含** `0e8d:760c`。于是 guard 在补丁完全正常时也判失败 → 构建红 →
+`Collect artifacts` 被跳过 → 已经编好的镜像被丢掉。run 48118935333 就是这样
+白跑 3h11m。
+
+正确做法是**不猜路径，直接查一手日志**（编译期必然打印）：
+
+```sh
+grep -aq 'Applying .*002-wifi-mt7601u-add-usb-id-0e8d-760c\.patch' build.log \
+  || { echo "::error::patch was not applied"; exit 1; }
+grep -aq 'patching file drivers/net/wireless/mediatek/mt7601u/usb\.c' build.log \
+  || { echo "::error::patch did not touch usb.c"; exit 1; }
+```
+
+日志里同时还有 `CC [M] .../backports-6.12.96/.../usb.o` 与 `LD [M] ...mt7601u.ko`，
+说明确实重编、确实链接。三件事都对不上才失败，而不是把一个「第二颗网卡是死的」
+镜像发出去。
 
 ### 10.5 兜底为什么还留着
 
