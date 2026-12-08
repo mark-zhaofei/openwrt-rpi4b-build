@@ -23,12 +23,28 @@
 #   it), then fed to sysupgrade.
 #
 # !! PARTITION LAYOUT: this firmware raised CONFIG_TARGET_KERNEL_PARTSIZE
-# !! from 64 to 256 MiB, so p2's start sector MOVED. sysupgrade detects this
-# !! and asks "Partition layout has changed. Full image will be written.
-# !! Continue?" with **Abort as the DEFAULT answer** -- i.e. plain Enter
-# !! aborts. Feeding sysupgrade the newline is therefore mandatory, and this
-# !! script does it explicitly via `printf 'n\n' | sysupgrade`. Without that
-# !! the upgrade silently does nothing and you reboot into the old firmware.
+# !! from 64 to 256 MiB, so p2's start sector MOVED. sysupgrade notices and
+# !! prints
+# !!     Partition layout has changed. Full image will be written.
+# !! followed by
+# !!     Abort (y/N):
+# !! That prompt comes from target/linux/bcm27xx/base-files/lib/upgrade/
+# !! platform.sh:  `ask_bool 0 "Abort" && exit 1`
+# !!   - the WORD being asked is "Abort", the default is 0 (i.e. N).
+# !!   - so the safe answer is "n" = do NOT abort = continue.
+# !! BUT (verified in package/base-files/files/lib/upgrade/common.sh):
+# !!   ask_bool() { local default="$1"; ... local answer="$default"
+# !!                [ "$INTERACTIVE" -eq 1 ] && { ...read answer... }
+# !!                [ "$answer" -gt 0 ]; }
+# !!   sysupgrade sets INTERACTIVE=0 and only "-i" turns it on, so ask_bool
+# !!   never reads stdin: it just returns the default 0 -> no abort -> it
+# !!   proceeds. Therefore piping an answer is NOT required, and piping
+# !!   "n" is the OPPOSITE of what a reader expects ("n" would mean
+# !!   "yes, Abort" if it were consumed at all).
+# !! So: do not pipe anything. Just run sysupgrade. If a future OpenWrt
+# !! starts defaulting that prompt to abort, this comment is the place to
+# !! look -- and then the correct fix is `-i` plus an explicit answer,
+# !! never a bare `n`.
 #
 # Steps performed:
 #   A) 1. fetch latest Release tag + asset list from api.github.com
@@ -187,11 +203,11 @@ ota_from_usb() {
     echo "    dry run OK"
 
     echo "==> flashing (board reboots in ~1-2 min)"
-    echo "    answering 'n' to the partition-layout prompt: p1 64 -> 256 MiB"
-    echo "    moved p2's start sector, so sysupgrade asks and defaults to Abort."
-    # `printf 'n\n'` answers the "Continue?" question. If the layout is
-    # unchanged this extra line is simply ignored by sysupgrade.
-    printf 'n\n' | sysupgrade -v "$IMG" || {
+    echo "    note: p1 64 -> 256 MiB moves p2's start sector, so sysupgrade"
+    echo "    will print 'Partition layout has changed' and an 'Abort (y/N)'"
+    echo "    prompt. Its default is N (= do not abort = go ahead), and"
+    echo "    INTERACTIVE=0 means it is not even read. Nothing to answer."
+    sysupgrade -v "$IMG" || {
         rc=$?
         echo "ERROR: sysupgrade returned $rc"
         return $rc
@@ -241,7 +257,9 @@ ota_from_network() {
 
     echo "==> starting sysupgrade"
     echo "    WiFi STA will reconnect automatically; IP stays the same if config preserved."
-    printf 'n\n' | sysupgrade -v /tmp/ota-firmware.img.gz
+    # No piped answer: see the PARTITION LAYOUT note at the top. sysupgrade's
+    # Abort prompt defaults to N and is not read while INTERACTIVE=0.
+    sysupgrade -v /tmp/ota-firmware.img.gz
 }
 
 # ---------------------------------------------------------------------------
