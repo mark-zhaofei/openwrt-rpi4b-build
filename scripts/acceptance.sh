@@ -145,7 +145,10 @@ if command -v ota-upgrade >/dev/null 2>&1; then
 
   # 两个 sysupgrade 调用点都必须在（U 盘通道 + 网络通道）。
   # 锚行首缩进，注释里提到 "sysupgrade -v" 不算。
-  N_CALL=$(grep -cE '^\s*sysupgrade -v' "$OTA_BIN" 2>/dev/null || true)
+  # 用 [[:space:]] 而不是 \s：本脚本在板子上由 busybox grep 跑，\s 是
+  # GNU 扩展、POSIX ERE 不定义它，busybox 下可能只当字面 s，缩进的调用点
+  # 就全匹配不到，N_CALL=0 —— 在完全正确的文件上误报。别改回 \s。
+  N_CALL=$(grep -cE '^[[:space:]]*sysupgrade -v' "$OTA_BIN" 2>/dev/null || true)
   if [ "${N_CALL:-0}" -eq 2 ]; then
     ok "ota-upgrade 有 2 个 sysupgrade 调用点（U 盘 + 网络两个通道都在）"
   else
