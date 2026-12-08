@@ -25,7 +25,7 @@ echo "  版本      : ${DISTRIB_DESCRIPTION:-unknown}"
 echo "  内核      : $(uname -r)"
 echo "  架构      : $(uname -m)"
 echo "  启动介质  : $(grep -o 'root=[^ ]*' /proc/cmdline 2>/dev/null | head -1)"
-echo "  运行时长  : $(uptime | sed 's/.*up //;s/,.*//')"
+echo "  运行时长  : $(cat /proc/uptime 2>/dev/null | awk '{printf "%d 分钟", $1/60}')"
 echo
 
 # ---------- 1. 分区布局（p1 应为 256 MiB） ----------
@@ -58,22 +58,56 @@ echo
 
 # ---------- 2. USB 存储（救援盘前提） ----------
 echo "--- 2. USB 存储支持（U 盘救援盘的前提）---"
-for mod in usb_storage uas scsi_mod sd_mod vfat; do
-  if lsmod 2>/dev/null | grep -q "^${mod} "; then
-    ok "模块已加载: $mod"
-  elif grep -q "${mod}" /lib/modules/*/modules.builtin 2>/dev/null; then
-    ok "模块内建: $mod (.ko 已编入)"
-  else
-    bad "缺少模块: $mod —— U 盘插上不会被识别"
+# 精确匹配 <mod>.ko，不能只 grep 子串：
+#   sd_mod  会同时命中 sd_mod.ko 和别的名字里带 sd_mod 的东西；
+#   vfat    只 grep 子串会命中 nls_vfat（那是 codepage 模块，不是文件系统）。
+# 顺序很重要：先看 lsmod（=m 且已加载），再看 modules.builtin（=y 直接编进内核），
+# 最后才去 modules.dep 里找 .ko 是否随镜像发布（=m 但还没加载，插盘时 AutoProbe 会拉）。
+has_mod() {
+  m=$1
+  if lsmod 2>/dev/null | awk '{print $1}' | grep -qx "$m"; then
+    echo loaded; return
   fi
+  for f in /lib/modules/*/modules.builtin; do
+    [ -f "$f" ] || continue
+    if grep -qE "/${m}\.ko$" "$f"; then echo builtin; return; fi
+  done
+  for f in /lib/modules/*/modules.dep; do
+    [ -f "$f" ] || continue
+    if grep -qE "/${m}\.ko:" "$f"; then echo available; return; fi
+  done
+  echo missing
+}
+
+for mod in usb_storage uas scsi_mod sd_mod vfat; do
+  st=$(has_mod "$mod")
+  case "$st" in
+    loaded)    ok "模块已加载: $mod" ;;
+    builtin)   ok "模块内建: $mod (编进内核，不依赖 modprobe)" ;;
+    available) ok "模块随镜像发布: $mod (插盘时 AutoProbe 自动加载)" ;;
+    *)         bad "缺少模块: $mod —— U 盘插上不会被识别（kmod-usb-storage 没进固件？）" ;;
+  esac
 done
 
-if [ -e /proc/partitions ]; then
-  SD=$(grep -E '^ +[0-9]+ +[0-9]+ +[0-9]+ +sd[a-z]$' /proc/partitions 2>/dev/null | awk '{print $4}' | head -3)
-  if [ -n "$SD" ]; then
-    ok "已识别 U 盘块设备: $SD"
-  else
-    warn "当前没有 sd* 设备（如果 U 盘没插就正常）"
+# 判据要收紧：只看「sdX 是不是真的挂在 USB 总线上」。
+# 板子上 SD 卡是 mmcblk0，U 盘是 sda；但在别的机器上 sda 可能就是内置盘，
+# 光 grep 'sd[a-z]' 会把内置盘当成 U 盘，属于假 PASS。
+USBFOUND=""
+for b in /sys/block/sd*; do
+  [ -e "$b" ] || continue
+  n=$(basename "$b")
+  # 沿 devices 路径往上找，路径里带 /usb 才算 USB 存储
+  real=$(readlink -f "$b/device" 2>/dev/null)
+  case "$real" in
+    */usb*) USBFOUND="$USBFOUND $n" ;;
+  esac
+done
+if [ -n "$USBFOUND" ]; then
+  ok "已识别 USB 块设备:$USBFOUND"
+else
+  # 退一步：如果 usb_storage 模块在、但枚举不到，说明枚举链本身有问题
+  if [ -e /proc/partitions ]; then
+    warn "没有 USB 块设备（U 盘没插，或 usb-storage 未绑定）"
   fi
 fi
 
@@ -81,6 +115,33 @@ if command -v mkfs.vfat >/dev/null 2>&1; then
   ok "dosfstools 可用: $(command -v mkfs.vfat)"
 else
   bad "缺少 mkfs.vfat —— dosfstools 没编进去"
+fi
+
+# 救援链的**两个脚本**必须都在，而且必须可执行。
+# 这里查 command -v 而不是 [ -x 路径 ]：文件存在但漏了 chmod +x 时，
+# 板子上敲 usb-rescue-guide 得到的是 "not found"，现象和"文件没打包"
+# 一模一样，很难分清。command -v 两者都能抓住。
+for t in ota-upgrade usb-rescue-guide; do
+  if command -v "$t" >/dev/null 2>&1; then
+    ok "救援脚本在位: $t ($(command -v "$t"))"
+  else
+    bad "缺少 $t —— U 盘救援路径从固件侧就断了（或用 push 时 mode 没给 100755）"
+  fi
+done
+# ota-upgrade 必须真的带 --from-usb 分支，不能只有网络通道
+if command -v ota-upgrade >/dev/null 2>&1; then
+  # 判据是**分发标签**（脚本里的 '--from-usb)'）而不是"输出里出现这个词"。
+  # 前者才是"有这个分支"，后者只要用法注释提一句就能满足。
+  # 板子上的 ota-upgrade 是 shell 脚本，直接读它比调用更可靠：
+  # 调用 --list 在没有盘时返回 1，容易和"不认识这个参数"混淆。
+  OTA_BIN=$(command -v ota-upgrade)
+  # 锚行首缩进 + 行尾的 ')'：裸 '--from-usb)' 会被脚本里
+  # "(no network? use --from-usb)" 这句提示的结尾满足，属于假通过。
+  if grep -qE '^    --from-usb\)$' "$OTA_BIN" 2>/dev/null; then
+    ok "ota-upgrade 带 --from-usb 分支（不是只有网络通道的旧版）"
+  else
+    bad "ota-upgrade 没有 --from-usb 分支 —— 装的是旧版，U 盘救不了"
+  fi
 fi
 echo
 
@@ -103,13 +164,19 @@ if [ -n "$T" ]; then
   done
   TR=$(cat "$T/available_tracers" 2>/dev/null)
   echo "      available_tracers: ${TR:-<空>}"
-  case "$TR" in
-    *function_graph*) ok "function_graph tracer 可用" ;;
-    *) bad "function_graph tracer 缺失" ;;
+  # 注意：available_tracers 是空格分隔的名字列表，没有前导空格。
+  # seq_puts(m, t->name) + seq_putc(' ') 的实现（kernel/trace/trace.c:t_show），
+  # 所以不能在两侧隐式假设有空格——统一用「加空格再做子串匹配」。
+  TR_P=" $TR "
+  case "$TR_P" in
+    *" function_graph "*) ok "function_graph tracer 可用" ;;
+    *) bad "function_graph tracer 缺失 —— CONFIG_KERNEL_FUNCTION_GRAPH_TRACER 没生效" ;;
   esac
-  case "$TR" in
-    *function*) ok "function tracer 可用" ;;
-    *) bad "function tracer 缺失" ;;
+  # 这里必须精确匹配 " function "，不能用 *function*：
+  # function_graph 里也含子串 function，用子串会假通过。
+  case "$TR_P" in
+    *" function "*) ok "function tracer 可用" ;;
+    *) bad "function tracer 缺失 —— CONFIG_KERNEL_FUNCTION_TRACER 没生效" ;;
   esac
   if [ -s "$T/available_filter_functions" ]; then
     ok "available_filter_functions 非空（$(wc -l < "$T/available_filter_functions") 个可插桩函数）"
@@ -185,13 +252,15 @@ else
   bad "bpftool 缺失"
 fi
 
-# 关键内核模块
+# 关键内核模块（同样是三段判定，不要用 modinfo —— BusyBox 镜像常常没有它）
 for m in cls_bpf act_bpf sch_ingress; do
-  if lsmod 2>/dev/null | grep -q "^${m} " || modinfo "$m" >/dev/null 2>&1; then
-    ok "内核模块可加载: $m"
-  else
-    bad "缺少内核模块: $m —— kmod-sched-bpf / kmod-sched-core 没生效"
-  fi
+  st=$(has_mod "$m")
+  case "$st" in
+    loaded)    ok "sch 模块已加载: $m" ;;
+    builtin)   ok "sch 模块内建: $m" ;;
+    available) ok "sch 模块随镜像发布: $m" ;;
+    *)         bad "缺少 sch 模块: $m —— kmod-sched-bpf / kmod-sched-core 没生效，tc filter bpf 用不了" ;;
+  esac
 done
 
 if [ -e /proc/sys/net/core/bpf_jit_enable ]; then
