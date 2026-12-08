@@ -124,7 +124,13 @@ p2 从 104 MiB 的 212992 扇区变成 **1048576 扇区 = 536870912 字节 = 512
 upgrade: Reading partition table from bootdisk...
 upgrade: Reading partition table from image...
 Partition layout has changed. Full image will be written.
+Abort (y/N):
 ```
+
+第二行由 `ask_bool 0 "Abort"` 打印（`target/linux/bcm27xx/base-files/
+lib/upgrade/platform.sh`）。**默认 N = 不中止 = 继续刷写**；且
+`INTERACTIVE=0` 时 `ask_bool` 不读 stdin，所以非交互执行会直接往下走，
+既不需要、也不能靠喂一个字母来控制它。
 
 然后刷入，重启后实测：
 
@@ -294,6 +300,7 @@ ssh root@$B 'sysupgrade -T /tmp/fw.img.gz'
 #   upgrade: Reading partition table from bootdisk...
 #   upgrade: Reading partition table from image...
 #   Partition layout has changed. Full image will be written.
+#   Abort (y/N):     <- 默认 N=继续；非交互下不读输入，无需应答
 
 # 5. 正式升级（保配置）。写入时 SSH 会主动断开，这是正常的
 ssh root@$B 'sysupgrade -v /tmp/fw.img.gz'
