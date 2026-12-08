@@ -301,3 +301,521 @@ python -c "import yaml;d=yaml.safe_load(open('.github/workflows/build.yml'));pri
 必须显式用 `C:\Program Files\Git\bin\bash.exe`。
 
 本轮实测：17 个步骤，0 语法错误。
+
+---
+
+## 八、`tools/verify_config.py`：证明符号真的活下来了
+
+「构建成功」证明不了 config 生效。`make defconfig` 有两类**静默丢弃**：
+
+1. **未定义的符号**：Kconfig 树里根本没有这个名字 → 无警告、无 `is not set`，直接消失；
+2. **`depends on` 不满足**：同样消失。典型是 `perf`（`@KERNEL_PERF_EVENTS`）
+   和 `ply`（`@KERNEL_BPF_EVENTS`）——它们的 Kconfig 条目在依赖不满足时**整体不可见**，
+   所以基线 `config.full` 里连 `# CONFIG_PACKAGE_perf is not set` 都没有。
+   **「找不到这一行」可能是「=n」，也可能是「符号不存在」，两者含义完全不同。**
+
+用法：
+
+```bash
+python tools/verify_config.py artifacts/config.full -v
+```
+
+三种判定：`PRESENT`（值符合）、`NOTSET`（`is not set`，对 `=n` 是正确）、
+`ABSENT`（到处都没有 → FAIL）。只在前两种才 PASS。
+
+写这个工具时踩到的两个解析 bug，都值得记：
+
+- **别用 `\w+` 匹配 config 符号名**。包名里全是 `-` 和 `.`（`kmod-usb-storage`、
+  `ip-tiny`、`libusb-1.0`、`luci-i18n-base-zh-cn`），`\w+` 会让它们全部落到
+  `ABSENT`，于是永远误报失败。必须用 `[^ ]+`。
+- **`is not set` 的判定必须放在「跳过 `#` 行」之前**。diffconfig 里刻意的
+  `=n` 就是写成 `# CONFIG_X is not set`，先 `continue` 会把它们全部漏掉——
+  漏掉的恰恰是最需要验证的那三个（`ip-tiny`、`tc-tiny`、`bpftool-full`）。
+  修正前只解析出 55 个符号，修正后 108 个。
+
+**它抓出的三个真实缺陷**（本轮已修）：
+
+| 错误写法 | 正确写法 | 依据 |
+|---|---|---|
+| `CONFIG_PACKAGE_libusb-1.0-0` | `CONFIG_PACKAGE_libusb-1.0` | `package/libs/libusb/Makefile:28` 是 `define Package/libusb-1.0`；末尾的 `-0` 只是 `ABI_VERSION:=0` 给 .ipk **文件名**加的，不是符号名 |
+| `CONFIG_TARGET_DEVICE_bcm27xx_bcm2711_DEVICE_rpi-4` | `CONFIG_TARGET_bcm27xx_bcm2711_DEVICE_rpi-4` | 实测 `artifacts/config.full:58` 的真实落盘形态；多出的 `DEVICE_` 前缀是 ImageBuilder 文件语法 |
+| （`CONFIG_CCACHE=y` 是否该留） | **保留** | 见下方「第三类状态」 |
+
+前两条在基线里是 `ABSENT` 而不是 `=n`，这正是 defconfig 对「不存在的符号」
+的表现形式。
+
+### 8.1 第三类状态：「没打印出来，但确实生效」
+
+这是本轮最需要记住的一条，因为它会让校验器**永久误报**，而且是那种
+「看起来像工具坏了、其实是自己不懂 Kconfig」的误报。
+
+`CONFIG_CCACHE` 定义在 `config/Config-devel.in:81`：
+
+```
+config CCACHE
+    bool "Use ccache" if DEVEL
+```
+
+注意那个 `if DEVEL`。当 `DEVEL=n`（本项目就是）时，这个符号的 **prompt 不可见**。
+Kconfig 对 prompt 不可见、且没有 `default` 的符号，行为是：
+
+> **值会被保留、会生效，但不会写进输出的 `.config` 文件。**
+
+于是出现了看起来很矛盾的一组事实，我用三份独立证据确认过：
+
+| 证据 | 内容 |
+|---|---|
+| `config/diffconfig`（commit `d870bb70`） | 里面有 `CONFIG_CCACHE=y` |
+| 同一 commit 的 `artifacts/config.full` | **完全找不到 CCACHE 这一行**（既无 `=y` 也无 `is not set`） |
+| 同一 run 的 `build.log` | `C compiler...ccache aarch64-openwrt-linux-musl-gcc` |
+
+生效机制在 `rules.mk:340`：
+
+```make
+ifneq ($(CONFIG_CCACHE),)
+  TARGET_CC:= ccache $(TARGET_CC)
+  ...
+endif
+```
+
+它读的是 make 变量，不是文件，所以 `.config` 里有没有那一行无关紧要。
+
+**结论**：`INVISIBLE_BUT_ACTIVE` 这类符号不能判 `ABSENT`，工具里单列一栏
+「NOT PRINTED BUT ACTIVE (expected)」。目前名单里只有 `CCACHE` 一个，
+加新条目必须同时具备三个条件：Kconfig 定义（prompt 有条件）、
+makefile 消费者（说明值为什么有用）、日志实证（证明确实生效）。
+**不要凭猜测往里加**——加错了就等于自己把工具的眼睛蒙上了。
+
+---
+
+## 九、⚠ 别在构建跑到一半时推送（会自杀）
+
+`build.yml` 顶部有：
+
+```yaml
+concurrency:
+  group: openwrt-rpi4b-${{ github.ref }}
+  cancel-in-progress: true
+```
+
+含义是：**同一个 ref 上只要来了新的 run，正在跑的那个立刻被取消。**
+
+本轮实际发生了一次：#40（`workflow_dispatch`，跑了 41 分钟，`Generate .config`
+已成功）在我推送 `config/diffconfig` 之后被 #41 直接取消，结果是
+`concl=cancelled`，第 11 步 `Build firmware` 中断，**一份产物都没有**。
+
+所以：
+
+- 想改 config / docs / scripts 又要等构建时，**先等它出包，或者推到别的分支**；
+- 用 `workflow_dispatch` 起的 run 同样受这条规则约束，`event` 不同不代表豁免；
+- 判断是否被取消，看 `conclusion` 是不是 `cancelled`（步骤列表里对应步骤会显示
+  `cancelled`，而不是 `failure`）。
+
+---
+
+## 十、CRLF 不是玄学，但「怎么检测 CRLF」很容易搞错
+
+本轮踩了一次假警报，值得单独写下来，因为它差点导致一次错误的「修复」。
+
+### 10.1 真问题：CI 里的 shell 脚本必须是 LF
+
+GitHub Runner 是 Linux，`/bin/sh`（dash 或 bash）读到 `\r\n` 时，
+`if ... then\r` 的 `then\r` 不等于 `then`，直接报
+`Syntax error: end of file unexpected (expecting "then")`。
+`.config` / `diffconfig` 带 CRLF 更隐蔽：值会变成 `256\r`，
+`make defconfig` 解析数字失败或按字符串比较，**分区尺寸静默出错**。
+
+所以这些文件**必须**是 LF：
+`staging/build.yml`、`staging/diffconfig`、`scripts/*.sh`、
+`files/usr/sbin/*`、`files/etc/**/*`（凡是在 Linux 上被执行的）。
+
+### 10.2 假问题：`grep -c $'\r' file` 会骗你
+
+我一开始用这个判断行尾，结果三个文件都报 CRLF（245 / 364 / 658 个）。
+差点就去「修复」它们。实际全是纯 LF。
+
+原因是 Git Bash 里 `$'\r'` 常常展开成**空串**（不是回车），
+于是命令变成 `grep -c '' file`，也就是「匹配每一行」，
+返回的恰好是该文件的行数（245/364/658 都对得上）。
+**数字看着很像 CRLF 计数，其实是行数。**
+
+正确的检测方式：
+
+```bash
+python3 -c "
+import sys
+b = open(sys.argv[1], 'rb').read()
+crlf = b.count(b'\r\n')
+lone = b.count(b'\r') - crlf
+lf = b.count(b'\n')
+print(f'CRLF={crlf} lone_CR={lone} LF={lf}')
+" FILE
+```
+
+（或 `od -c FILE`，但 Python 最稳。）
+判据：**CRLF=0 且 lone_CR=0** 才算干净。
+
+### 10.3 换算工具：批量转 LF
+
+```bash
+python3 -c "
+import sys
+p=sys.argv[1]; b=open(p,'rb').read()
+b=b.replace(b'\r\n', b'\n')
+open(p,'wb').write(b)
+" FILE
+```
+
+本轮实测四个关键文件的真实状态（全部干净）：
+
+| 文件 | 字节 | CRLF | 孤立 CR | LF |
+|---|---|---|---|---|
+| `files/usr/sbin/ota-upgrade` | 9,887 | 0 | 0 | 245 |
+| `scripts/acceptance.sh` | 13,259 | 0 | 0 | 364 |
+| `staging/diffconfig` | 35,944 | 0 | 0 | 658 |
+| `staging/build.yml` | 36,940 | 0 | 0 | 640 |
+
+### 10.4 顺带一个测试隔离教训
+
+做 guard 负向测试时，我用**符号链接**把「仓库副本」指到真实目录，
+结果 `sed -i` 穿透软链接，把**真实文件**里的 `--from-usb` 全改成了
+`--from-XX`，还差点以为备份是干净的（因为备份发生在污染之后）。
+
+规则：**负向测试必须复制真文件，不能用软链接指回去。**
+（`cp -a` 建真实副本，测完删掉。）
+
+还有第二个坑，同样来自那次测试：**相对路径 `../build-repo` 是相对
+当前工作目录解析的。** 我把 cwd 设在 `sandbox/wd`，本意是让
+`../build-repo` 落到 `sandbox/build-repo`（我放被改动副本的地方），
+但实际落到了上一层的另一个目录 —— 一个**干净的原件**。于是所有负向
+测试都读到了没被改过的文件，"预期失败" 的用例全部通过，看起来像是
+guard 完全失效。
+
+规则：**sandbox 的目录层级必须和 CI 里一模一样**（CI 中 cwd 是
+`openwrt/`，`../build-repo` 是仓库根）。cwd 放错了，测的就不是你想
+测的那个文件。判定方法：在测试里先 `echo $PWD` + `ls ../build-repo`
+确认落点，别靠假设。
+
+## 十一、guard 的四种假通过（都是实测踩出来的）
+
+这一节值得单独列出来，因为「写了一条 grep」和「这条 grep 真的在检查
+东西」之间差了四种失败模式。它们的共同点是：**负向测试（把功能真删掉）
+之后 guard 仍然通过**。
+
+### 11.1 注释满足裸字符串（最常犯）
+
+`grep -q -- '--from-usb' ota-upgrade` 看似在检查"有没有 U 盘通道"，
+但这个字符串在文件里出现 5 次：
+
+```
+16:  #   ota-upgrade --from-usb [PATH]        # 用法注释
+17:  #   ota-upgrade --from-usb --list        # 用法注释
+19:  # --from-usb semantics                  # 小节标题
+211:    ... (no network? use --from-usb) ...  # 错误提示文字
+255:    --from-usb)                           # ← 唯一真正干活的
+```
+
+把第 255 行的 `case` 标签改成 `--from-usX)`（功能彻底消失），裸 grep
+**照样通过**。同理 `usb-rescue-guide` 里 `--flash` / `--mount` / `--list`
+也都被文件头部的用法注释满足。
+
+修法：锚定到**承担功能的语法位置**。
+- case 分发标签 → `grep -qE '^    --from-usb\)$'`（行首 + 右括号 + 行尾）
+- 函数定义 → `grep -qF "show_images() {"`（查定义而不是查调用点：
+  调用点还在、定义没了，正是要抓的那种"跑起来 not found"）
+
+注意 `--from-usb)` 这个锚定还不够：文件第 211 行的提示文字
+`(no network? use --from-usb)` **以 `--from-usb)` 结尾**，所以裸配
+`--from-usb)` 依旧假通过。必须加行首缩进锚 `^    `。
+
+### 11.2 只查"某处存在"而不是"每一处都在"
+
+`printf 'n\n' | sysupgrade` 在两个通道各有一行（U 盘通道 + 网络通道），
+两边都必须喂 `n`。用 `grep -q`（`-q` = 存在即成功）只验证了"至少一处"，
+删掉其中一个通道的管道仍然通过。
+
+修法：用 `grep -c` 数个数，断言等于预期条数。
+
+```sh
+P_PIPE=$(grep -cE "^    printf 'n\\\\n' \| sysupgrade -v" "$OTA" || true)
+[ "${P_PIPE:-0}" -lt 2 ] && echo "::error::only ${P_PIPE} of 2 channels feed 'n'"
+```
+
+YAML 里写 `\\\\n` 是有讲究的：YAML 双引号串会把 `\\` 折成 `\`，所以要
+在 shell 里得到正则的 `\\n`（匹配字面反斜杠 + n），YAML 里得写四个斜杠。
+**改完必须用 `yaml.safe_load` 把 `run` 字段打出来看字面值**，别靠肉眼
+数斜杠 —— 这个坑我踩了两轮。
+
+### 11.3 两个独立 grep 各查各的（拆开就失去关联）
+
+早先的写法是两个 grep：一个找 `printf 'n`，一个找 `sysupgrade -v`。
+看着是"两个必要条件都检查了"，实际它们可以在**不同行**分别满足：
+把 U 盘通道的 `printf` 删掉后，`sysupgrade -v` 仍能在**网络通道**那行
+匹配到，两个 grep 都成功，guard 通过 —— 而 U 盘通道已经不喂 `n` 了。
+
+修法：一次匹配**完整管道**（`printf ... | sysupgrade`），不要拆。关联
+关系本身才是要验证的东西。
+
+### 11.4 成功信息无条件打印
+
+负向测试失败时，日志里仍会出现一行
+
+```
+ota-upgrade: --from-usb present, layout prompt answered, sh -n clean
+```
+
+紧跟着一串 `::error::`。读日志的人（尤其是三个月后的自己）先看到的是
+那句"clean"，会直接跳过下面的错误。
+
+修法：引入 `OTA_BAD` / `GUIDE_BAD` 计数器，只在计数为 0 时打印成功行：
+
+```sh
+if [ "$OTA_BAD" -eq 0 ]; then
+  echo "ota-upgrade: ... clean"
+else
+  echo "ota-upgrade: $OTA_BAD check(s) FAILED (see ::error:: above)"
+  MISSING=$((MISSING+OTA_BAD))
+fi
+```
+
+### 11.5 怎么证明 guard 不是摆设
+
+每加一条 guard，**必须**配一组"把功能真删掉"的负向测试，并且期望
+`rc=1`。判定表长这样（`ota-upgrade` 实测 8/8）：
+
+| 用例 | 期望 rc | 命中的断言 |
+|---|---|---|
+| 原样 | 0 | （全部通过） |
+| 文件缺失 | 1 | `missing - no offline upgrade path` |
+| 删 `--from-usb)` 标签 | 1 | `lost its --from-usb dispatch branch` |
+| 删 U 盘通道 printf 管道 | 1 | `only 1 of 2 channels` |
+| 删网络通道 printf 管道 | 1 | `only 1 of 2 channels` |
+| 两处管道都删 | 1 | `only 0 of 2 channels` |
+| 追加 `if true; then` | 1 | `shell syntax error` |
+| 恢复原样 | 0 | （全部通过） |
+
+最后一行「恢复原样 → 0」很重要：它证明前面的 1 是**被这次改动**触发
+的，而不是某个一直存在的既有错误。
+
+## 十二、`set -e` 会吃掉你最需要的那条错误信息
+
+这是本轮最值得记的一条，因为它的表现是「脚本静默退出」而不是报错。
+
+### 12.1 机制
+
+POSIX 规定**简单赋值**的退出码等于命令替换的退出码：
+
+```sh
+size=$(wc -c < "$img")     # 退出码 = wc 的退出码
+```
+
+所以在 `set -e` 下，只要 `wc` 返回 1（文件读不了、设备被拔掉），脚本
+在**这一行**就终止了，后面精心写的 `echo "ERROR: ..."` 一行都执行不到。
+实测（dash 与 bash 行为一致）：
+
+```sh
+set -e
+echo "A"                                   # 打印
+size=$(wc -c < /nonexistent/x 2>/dev/null) # 死在这里
+echo "B size=[$size]"                      # 永远不打印
+```
+
+输出只有 `A`，退出码 1。
+
+`case` 分支里的**裸函数调用**也不豁免：
+
+```sh
+case "$1" in
+  --list) show_images; echo "should print" ;;
+esac
+```
+
+`show_images` 内部的 `imgs=$(find_images)` 一旦让 `find` 返回 1
+（搜索目录不存在时 find 就是这么返回的），整脚本直接死，`should print`
+不打印。这正是 `usb-rescue-guide --list` 在「U 盘上没镜像」时的场景 ——
+**用户最需要看到"没找到镜像"这句话的时候，脚本什么都不说就退出了。**
+
+### 12.2 两类脚本要用不同策略
+
+| 脚本类型 | 策略 | 理由 |
+|---|---|---|
+| 写盘类（`ota-upgrade`） | **保留** `set -e`，但把探测取值全部 `|| true` | 刷 flash 必须 fail-fast；但读 size/hash 失败要自己出提示 |
+| 诊断类（`usb-rescue-guide`） | **去掉** `set -e`，只留 `set -u` | 它存在的意义就是把异常态讲清楚，任何"提前退出"都违背目的 |
+
+`usb-rescue-guide` 的注释里写明了原因，防止后来者"顺手加回 set -e"：
+
+```sh
+# 为什么**不能**用 set -e（这一条是用真机语义验证出来的，别改回去）：
+#   POSIX 规定简单赋值的退出码 = 命令替换的退出码 ...
+#   也就是说救援向导最该输出提示的那些"异常态"，恰好全被 set -e 掐死。
+#   所以这里只开 set -u（抓未定义变量），所有取值的赋值都显式 || true。
+set -u
+```
+
+### 12.3 加固模板
+
+```sh
+size=$(wc -c < "$img" 2>/dev/null || true)
+if [ -z "$size" ]; then
+    echo "ERROR: cannot read $img (unreadable / bad sector / pulled out?)"
+    return 1
+fi
+```
+
+要点是 `|| true` **加空值自检**。只加 `|| true` 而不检查空值，后面
+`$((size / 1024 / 1024))` 会把空串当 0 算，输出 "0 MiB" —— 又是一个
+看起来正常、实际是错的结果。
+
+### 12.4 另一个坑：`sha256sum` 会加反斜杠前缀
+
+GNU coreutils 在文件名含反斜杠或换行时，会在哈希前加一个 `\` 作为
+转义标记。Git Bash 处理 `C:\Users\...` 路径时就会这样：
+
+```
+ERROR: sha256 mismatch (want 3e656a64... got \3e656a64...)
+```
+
+哈希值本身是正确的，只是多了个前缀 —— 但这会让**每一个合法镜像都被
+判定为校验失败**，是最坏的那种 bug（功能整个不可用，而错误信息看起来
+像是文件坏了）。
+
+板子上路径是 `/mnt/usb/...`，无反斜杠，通常不会触发；但剥掉它零风险，
+因为 sha256 是十六进制，不可能以 `\` 开头：
+
+```sh
+want=$(printf '%s' "$want" | tr -d '\\')
+got=$(printf '%s' "$got" | tr -d '\\')
+```
+
+### 12.5 验证"喂 n"真的送达了
+
+`printf 'n\n' | sysupgrade -v` 这条管道的作用是回答 sysupgrade 的
+`Partition layout has changed` 提示（默认答案是 **Abort**）。不喂 `n`
+等于白刷。要证明它真的送达，用 shim 拦 `sysupgrade` 并记录 stdin：
+
+```sh
+#!/bin/sh
+echo "ARGV:$*" >> "$SHLOG"
+if [ "$1" = "-T" ]; then exit 0; fi
+read -r line || true
+echo "STDIN:[$line]" >> "$SHLOG"
+```
+
+实测日志：
+
+```
+ARGV:-T /media/openwrt-...img.gz     ← dry run
+ARGV:-v /media/openwrt-...img.gz     ← 真刷
+STDIN:[n]                            ← 'n' 确实送达
+```
+
+三行齐了才算通过。只看到 `ARGV:-v` 而没看到 `STDIN:[n]`，说明管道被
+拆了或者被重定向吃了。
+
+---
+
+## 十三、MBR 跨度多出来的那 8 MiB（`ptgen` 的 `+1`）
+
+这一节存在的原因很直接：**我先按「两个分区相加」算过一遍，全算错了**，
+而且错得很隐蔽 —— 只差 8 MiB，落在「究竟能不能写进 8 GB U 盘」这个
+判定边界上时，结论会正好反过来。
+
+### 13.1 规则来自 upstream，不是猜的
+
+`target/linux/bcm27xx/image/gen_rpi_sdcard_img.sh`：
+
+```sh
+align=4096                    # 单位 KiB，不是扇区
+set $(ptgen -o $OUTPUT -h 4 -s 63 -l $align \
+        -t c  -p ${BOOTFSSIZE}M \
+        -t 83 -p ${ROOTFSSIZE}M)
+```
+
+`-l 4096` KiB ⇒ `4096 * 1024 / 512 = 8192` 扇区 = **4 MiB** 对齐单位。
+`ptgen` 给每个分区算起点用的是：
+
+```text
+start = (prev_end / ALIGN + 1) * ALIGN
+```
+
+关键是那个 **`+1`**：即使 `prev_end` 正好落在对齐边界上，它也会**再前进
+一个完整单位**。于是 p1 前面留 4 MiB、p2 前面再留 4 MiB，合计 **8 MiB**
+的固定空隙，与分区大小无关。
+
+### 13.2 逐扇区核对（这才是「验证过」的定义）
+
+真实镜像 `openwrt-bcm27xx-bcm2711-rpi-4-squashfs-factory.img.gz`（v24.10.8，
+`ext4-factory` 变体的 MBR 与它**逐字节相同**）：
+
+| 项 | `ptgen(64, 512)` 推算 | 真实 MBR |
+| --- | --- | --- |
+| p1 start | 8192 | **8192** |
+| p1 size | 131072 | **131072** |
+| p2 start | 147456 | **147456** |
+| p2 size | 1048576 | **1048576** |
+| span | 1196032 扇区 = 612,368,384 B | **612,368,384 B（584.0 MiB）** |
+
+对得上，才能说这条规则是实测的而不是推理的。**注意 p2 起点是 147456
+而不是 139264**，差的正是那 8192 扇区 —— 早期文档把它当成异常，其实
+这才是正常值。
+
+### 13.3 现成的算尺，不用等构建
+
+```sh
+python tools/check_image_fit.py --layout 256 3072
+```
+
+输出直接给出预测 MBR，并明说「相加 ≠ 跨度」：
+
+```
+p1: start=  8192 s ( 4.0 MiB) size=524288 s (256.0 MiB)
+p2: start=540672 s (264.0 MiB) size=6291456 s (3072.0 MiB)
+MBR span ends at 3,498,049,536 bytes (3336.0 MiB)
+NOT boot+root = 3328 MiB -- alignment adds 8.0 MiB
+VERDICT: FITS - margin 4,293.4 MiB
+```
+
+### 13.4 为什么必须写进 CI guard（以及一个差点自己挖的坑）
+
+这种失效**不报错**：p2 从 3072 改回 8192，构建照样成功、板子照样能跑，
+只有到「插 8 GB U 盘做救援盘」那天才会发现写不进去 —— 而那正好是最需要
+救援盘的时刻。
+
+但第一版 guard 我写错了，而且错法很典型：**拿 8 GB U 盘去卡主固件**。
+主固件 p2=8192 本来就是给 32 GB SD 卡设计的，它必然超出 8 GB ——
+那是设计如此。如果按那个版本提交，**每一次正常构建都会被自己的 guard
+判成失败**，比不加 guard 更糟。修正后的职责划分：
+
+| 谁 | 判什么 | 由谁判 |
+| --- | --- | --- |
+| 主固件（p2=8192） | 跨度 ≤ 板上实测的 32 GB 卡（30,436 MiB） | `build.yml` |
+| 救援盘（p2=3072） | 跨度 ≤ 8 GB 标称盘（7,629 MiB） | `tools/check_image_fit.py` |
+| 对齐模型是否漂移 | 64+512 必须仍是 612,368,384 B | `build.yml` |
+
+`build.yml` 里那段的最终形态：
+
+1. **正向**：算出 span，超过 32 GB 卡容量就 `::error::` 并计入 `MISSING`；
+   —— 这才是真会坏的情形：分区表指向卡外，`sysupgrade` 会把卡写坏。
+2. **提示（不是错误）**：跨度超过 8 GB 时打一行 `note:`，说明「这个包
+   不能直接做 8 GB 救援盘」；
+3. **反向**：若配置恰为 64+512，则 span 必须等于 `612368384`，否则说明
+   上游改了 `align` 或 `ptgen` 行为。
+
+第 3 条是重点。只写第 1 条的话，guard 依赖的是「我此刻对 `ptgen` 的
+理解」；加了第 3 条，它依赖的是「这个理解必须持续复现一个已知的真实
+镜像」。前者会随上游漂移而**静默失效**，后者不会。
+
+实测四种配置（`MISSING` 应为 0/0/0/1）：
+
+| 配置 | 跨度 | 结果 |
+| --- | --- | --- |
+| 256 + 8192（主固件） | 8,456 MiB | `MISSING=0` + 一行 8 GB note ✓ |
+| 256 + 3072（救援盘） | 3,336 MiB | `MISSING=0` ✓ |
+| 64 + 512（旧镜像） | 584 MiB | `MISSING=0` ✓ |
+| 256 + 32768（故意越界） | 33,032 MiB | `::error::` 超出 31,914,983,424 B，`MISSING=1` ✓ |
+
+### 13.5 一句话备忘
+
+> 8 GB 盘 = 7,629 MiB。`256+3072` 实际要 **3,336 MiB**，
+> `256+8192` 实际要 **8,456 MiB**（超 826.6 MiB）。
+> 相加永远少算 8 MiB，别再用相加去判容量。
