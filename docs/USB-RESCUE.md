@@ -170,7 +170,9 @@ p1=256 + p2=3072，两个分区相加 3,328 MiB，**MBR 跨度 3,336 MiB**
 > **p2 改小会不会导致 rootfs 装不下？** 不会。rootfs 实际内容约 100 MiB，
 > 3072 MiB 有 30 倍余量（见 `artifacts/config.buildinfo` 与 squashfs 实际尺寸）。
 > 但要注意：**刷回主固件（p2=8192）时分区布局会变化**，
-> `sysupgrade` 会提示 `Partition layout has changed`，需交互确认（见第六节末）。
+> `sysupgrade` 会提示 `Partition layout has changed` 并紧跟一句
+> `Abort (y/N):`，**默认 N 即继续**；非交互下它不读输入，因此无需应答
+> （见第六节末与 `docs/PARTITION.md`）。
 
 **做法 C（改现成镜像内部的分区表）—— 不推荐**：用 `ptgen`/`parted` 改
 `factory.img` 的分区大小，但 `gen_rpi_sdcard_img.sh` 生成镜像时已按原尺寸
@@ -327,10 +329,16 @@ usb-rescue-guide --flash [IMG] # 调 ota-upgrade --from-usb 真正刷写
 - **不能救物理损坏的 SD 卡。** 卡坏了只能换。
 - **不解决"分区表变了"这件事本身。** p1 从 64 MiB 变 256 MiB 后 SD 卡的
   p2 起始扇区整体后移，旧固件上做 `sysupgrade` 会提示
-  `Partition layout has changed. Full image will be written.` 且 **Abort
-  是默认答案**。这就是 `ota-upgrade` 里那句
-  `printf 'n\n' | sysupgrade -v` 存在的原因 —— 不喂这个 `n` 等于什么都没刷。
-  细节见 `docs/PARTITION.md`。
+  `Partition layout has changed. Full image will be written.` 再跟一句
+  `Abort (y/N):`
+
+  **这里曾经写错过，值得记一笔。** 早期版本说"Abort 是默认答案，所以必须喂
+  `n`"，`ota-upgrade` 里也真有一句 `printf 'n\n' | sysupgrade`。查上游源码后
+  两半都反了：`platform.sh` 是 `ask_bool 0 "Abort"`（问"要不要中止"，默认
+  **N=不中止**），而 `common.sh` 的 `ask_bool` 只在 `INTERACTIVE=1` 时读 stdin，
+  `sysupgrade` 默认 `INTERACTIVE=0`，所以它**从不读**这个答案。喂 `n` 既多余、
+  语义又相反（对 Abort 提问答 n = 是，请中止）。该管道已删除，
+  `ota-upgrade` 现在直接 `sysupgrade -v`。细节见 `docs/PARTITION.md`。
 
 ---
 
