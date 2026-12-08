@@ -159,29 +159,83 @@ jobs:
           grep -q '^CONFIG_LUCI_LANG_zh_Hans=y$' .config || { echo "::error::CONFIG_LUCI_LANG_zh_Hans not set - LuCI Chinese pack will be dropped"; MISSING=$((MISSING+1)); }
 
           # ---- 分区 / 镜像守卫 -------------------------------------------
-          # PARTSIZE 与 EXT4FS 是一对必须同时成立的符号，`make defconfig` 会按
-          # Config-images.in 的 default/depends 重新推导它们，所以不能只看
-          # diffconfig 写了什么，要看 defconfig 之后的 .config 实际值。
+          # `make defconfig` 会按 Config-images.in 的 default/depends 重新推导
+          # 这些符号，所以不能只看 diffconfig 写了什么，要看 defconfig 之后的
+          # .config 实际值。断言的是「结果」，不是「我写了什么」。
           #
-          # 为什么卡这一关：PARTITION 大小也决定 ext4 镜像大小
+          # 为什么必须卡这一关：PARTSIZE 同样决定 ext4 镜像的大小
           #   squashfs-sysupgrade  96.28 MiB，与 PARTSIZE 无关
           #   ext4-sysupgrade      = make_ext4fs -l $PARTSIZE，整个分区填满
           #   run 33 实测：ext4-sysupgrade 584.00 MiB @ PARTSIZE=512
-          # ⇒ 在 PARTSIZE=8192 下若 ext4 被重新打开，镜像会变成 ≈8.1 GB。
+          # ⇒ PARTSIZE=8192 下若 ext4 仍然开启，镜像会是 ≈8.1 GB，
+          #   runner 磁盘和上传时间都撑不住。
           #
-          # 另一个反方向的坑：TARGET_IMAGES_GZIP 的唯一满足依赖是
-          # TARGET_ROOTFS_EXT4FS（其余是 x86/armsr/malta/loongarch64）。关掉
-          # ext4 后 gzip 会静默失效，产物变成未压缩的裸 .img，体积翻倍且
-          # 与文档里的所有尺寸记录不符 —— 所以必须显式断言它为 y。
+          # 关于 bcm27xx 的 FEATURES：它含 `ext4 rootfs-part`，因此
+          # Config-images.in:92 的 `default y if USES_EXT4` 会默认打开 EXT4FS。
+          # 但 default 只是默认值 —— diffconfig 里的
+          # "# CONFIG_TARGET_ROOTFS_EXT4FS is not set" 能覆盖它，run 36 的日志
+          # 证实了这一点（guard 没有报 EXT4FS，同时 p2 已是 8192 MiB）。
+          # 所以这条断言防的是「将来有人删掉 diffconfig 那一行」，不是防默认值。
+          #
+          # ⚠ 不要断言 TARGET_IMAGES_GZIP=y（我第一次就是这么写的，run 36 因此
+          # 败在第 8 步）。原因是它的 depends：
+          #   Config-images.in:285  depends on TARGET_ROOTFS_EXT4FS || TARGET_x86
+          #                                 || TARGET_armsr || TARGET_malta || TARGET_loongarch64
+          # EXT4FS 一关，其余四个 target 都不成立，符号直接不可见 —— 于是写
+          # `CONFIG_TARGET_IMAGES_GZIP=y` 会被 defconfig 静默丢弃，断言必然失败。
+          #
+          # 而且它对本 target 本来就没有实际作用，这一点也纠正一下：
+          # rpi-4 的两个产物是
+          #   IMAGE/factory.img.gz    := ... | sdcard-img | gzip
+          #   IMAGE/sysupgrade.img.gz := ... | sdcard-img | gzip | append-metadata
+          # 后缀和压缩都由管线里显式的 `gzip` 步骤提供，而 `Build/gzip` 定义在
+          # include/image-commands.mk:405，**无条件存在**。TARGET_IMAGES_GZIP 的
+          # 真正作用点是 include/image.mk:729 的 GZ_SUFFIX，只给 ext4 类镜像
+          # 追加 .gz。所以它关不关，rpi-4 的 sysupgrade.img.gz 都是一个样。
+          #
+          # 结论：这条只在「ext4 开着」的前提下才有意义，作为警告输出即可。
           echo "### partition / image guard ###"
-          for pair in "CONFIG_TARGET_ROOTFS_PARTSIZE=8192" \
-                      "CONFIG_TARGET_IMAGES_GZIP=y"; do
-            grep -q "^${pair}$" .config \
-              || { echo "::error::${pair} missing - image layout would drift (see docs/PARTITION.md)"; MISSING=$((MISSING+1)); }
-          done
-          grep -q '^# CONFIG_TARGET_ROOTFS_EXT4FS is not set$' .config \
-            || { echo "::error::CONFIG_TARGET_ROOTFS_EXT4FS is enabled - ext4 image would be ~8.1 GB at PARTSIZE=8192"; MISSING=$((MISSING+1)); }
+          grep -q '^CONFIG_TARGET_ROOTFS_PARTSIZE=8192$' .config \
+            || { echo "::error::CONFIG_TARGET_ROOTFS_PARTSIZE is not 8192 - partition layout would drift (see docs/PARTITION.md)"; MISSING=$((MISSING+1)); }
+          if grep -q '^CONFIG_TARGET_ROOTFS_EXT4FS=y$' .config; then
+            echo "::error::CONFIG_TARGET_ROOTFS_EXT4FS is y - root.ext4 would be ~8.1 GB at PARTSIZE=8192 (make_ext4fs -l). Keep the '# ... is not set' line in config/diffconfig."
+            MISSING=$((MISSING+1))
+          else
+            # ext4 关掉时 IMAGES_GZIP 必然不可见，这是预期状态，不是故障。
+            grep -q '^CONFIG_TARGET_IMAGES_GZIP=y$' .config || \
+              echo "::notice::CONFIG_TARGET_IMAGES_GZIP is absent (expected once ext4 is off; rpi-4 gets .img.gz from the explicit gzip step in the IMAGE pipeline)"
+          fi
           echo "p2 will be $(grep '^CONFIG_TARGET_ROOTFS_PARTSIZE=' .config | cut -d= -f2) MiB"
+
+          # ---- USB WiFi guard -------------------------------------------
+          # Two MediaTek dongles are expected on this board: 0e8d:760c (MT7601U,
+          # station only) and 0e8d:7612 (MT7612U, capable of AP). They cannot be
+          # installed with opkg after flashing, because every kmod in the
+          # official feed is pinned to kernel = 6.6.144~f99b5a30a0b92b52358d2c9b6a760213-r1
+          # while this self-built firmware reports ~a26acad5e3df59374af9ab387e0383b5.
+          # opkg therefore rejects the whole chain as "incompatible with the
+          # architectures configured". They have to be compiled in, which is why
+          # these symbols must survive `make defconfig`.
+          #
+          # The -common and -usb packages are HIDDEN and pulled in automatically;
+          # asserting them here would just fail for the wrong reason.
+          echo "### USB WiFi guard ###"
+          for sym in CONFIG_PACKAGE_kmod-mt7601u \
+                     CONFIG_PACKAGE_kmod-mt76x2u \
+                     CONFIG_PACKAGE_kmod-mac80211 \
+                     CONFIG_DRIVER_11AC_SUPPORT; do
+            grep -q "^${sym}=y$" .config \
+              || { echo "::error::${sym} missing - one of the USB WiFi dongles will not work (see config/diffconfig)"; MISSING=$((MISSING+1)); }
+          done
+          # mt7601u-firmware is a data-only package (no kernel pin). The driver
+          # selects it, but assert the name so a silent dependency drop is visible.
+          grep -q '^CONFIG_PACKAGE_mt7601u-firmware=y$' .config \
+            || echo "::notice::CONFIG_PACKAGE_mt7601u-firmware is not y (should be auto-selected by kmod-mt7601u)"
+          # Do not let anyone quietly swap the wifi binary that carries our only
+          # remote path. Same symbol the WiFi STA guard below relies on.
+          grep -q '^CONFIG_PACKAGE_wpad-basic-mbedtls=y$' .config \
+            || echo "::notice::wpad variant changed away from wpad-basic-mbedtls - the STA uplink is the only remote path, verify before flashing"
+          echo "USB WiFi: mt7601u(station-only) + mt76x2u(AP-capable), 11AC=$(grep -c '^CONFIG_DRIVER_11AC_SUPPORT=y$' .config)"
 
           # ---- WiFi STA 链路守卫 ----------------------------------------
           # 板子唯一的远程通道就是 WiFi STA，任何会裁掉 DHCP 客户端或无线

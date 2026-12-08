@@ -70,11 +70,26 @@ CONFIG_TARGET_DEVICE_bcm27xx_bcm2711_DEVICE_rpi-4=y
 CONFIG_TARGET_ROOTFS_PARTSIZE=8192
 # Drop the ext4 rootfs images: they would be ~8.1 GB at this partition size,
 # and this board uses squashfs + overlay. See the block above for the evidence.
+# Note bcm27xx FEATURES includes `ext4`, so Config-images.in defaults
+# TARGET_ROOTFS_EXT4FS to y -- this line is what overrides that default.
 # CONFIG_TARGET_ROOTFS_EXT4FS is not set
-# TARGET_IMAGES_GZIP lost its only satisfied dependency when ext4 was dropped
-# (the others are TARGET_x86/armsr/malta/loongarch64, none of which apply here),
-# so re-state it explicitly or the sysupgrade image ships uncompressed.
-CONFIG_TARGET_IMAGES_GZIP=y
+#
+# Do NOT put CONFIG_TARGET_IMAGES_GZIP=y back here. It looks harmless but it
+# cannot survive defconfig once ext4 is off, because its only relevant
+# dependency disappears:
+#   Config-images.in:285  depends on TARGET_ROOTFS_EXT4FS || TARGET_x86
+#                                 || TARGET_armsr || TARGET_malta || TARGET_loongarch64
+# With ext4 off and none of the other four targets active, the symbol becomes
+# invisible and `make defconfig` silently drops the =y line. Run 36 proved it:
+# a guard asserting `CONFIG_TARGET_IMAGES_GZIP=y` failed at step 8.
+#
+# And it would not have bought anything anyway: rpi-4's artifacts are
+#   IMAGE/factory.img.gz    := ... | sdcard-img | gzip
+#   IMAGE/sysupgrade.img.gz := ... | sdcard-img | gzip | append-metadata
+# i.e. the .gz suffix and the compression both come from the explicit `gzip`
+# step in the pipeline, and Build/gzip is defined unconditionally in
+# include/image-commands.mk:405. TARGET_IMAGES_GZIP only drives GZ_SUFFIX in
+# include/image.mk:729, which appends .gz to *ext4* images. Irrelevant here.
 
 # ---- Build system ----------------------------------------------------
 CONFIG_CCACHE=y
@@ -209,3 +224,92 @@ CONFIG_PACKAGE_luci=y
 CONFIG_LUCI_LANG_zh_Hans=y
 CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
 CONFIG_PACKAGE_luci-theme-bootstrap=y
+
+# ======================================================================
+# USB WiFi: MT7601U (0e8d:760c) and MT7612U (0e8d:7612)
+# ======================================================================
+#
+# WHY THESE HAVE TO BE BUILT IN, NOT INSTALLED WITH opkg
+# -----------------------------------------------------
+# `opkg install kmod-mt7612u` fails on this board, and it is not a typo or a
+# network problem. Every kmod in the official feed declares
+#     Depends: kernel (= 6.6.144~f99b5a30a0b92b52358d2c9b6a760213-r1)
+# while this board runs
+#     kernel - 6.6.144~a26acad5e3df59374af9ab387e0383b5-r1
+# so opkg reports "incompatible with the architectures configured" for the
+# whole dependency chain. Measured on the board (2026-12-08):
+#     * pkg_hash_check_unresolved: cannot find dependency kernel (= 6.6.144~f99b5a30...) for kmod-mac80211
+#     * pkg_hash_fetch_best_installation_candidate: ... incompatible with the architectures configured
+# DISTRIB_TAINTS='no-all' confirms this firmware is self-built, so its kernel
+# build-id is local and can never match the official feed. Any kmod must come
+# from our own build. (The firmware packages -- mt7601u-firmware, and mt7662
+# firmware inside the driver -- are plain data files with no such pin, but they
+# are pulled in by the kmod dependencies anyway.)
+#
+# CHIP 1: MT7601U (0e8d:760c, "802.11 n WLAN")
+# --------------------------------------------
+# Confirmed to be mt7601u and NOT mt76x0u by the USB endpoint layout:
+#   board:      8 bulk endpoints -- IN 0x84/0x85, OUT 0x04..0x09
+#   mt7601u/usb.h requires exactly __MT_EP_IN_MAX=2 IN + __MT_EP_OUT_MAX=6 OUT
+#   (IN: PKT_RX, CMD_RESP; OUT: INBAND_CMD, AC_BK, AC_BE, AC_VI, AC_VO, HCCA)
+# That 2+6 layout is MT7601-specific. mt76x0u would be a different driver.
+#
+# ⚠ 802.11n only, and 2.4 GHz only -- that is a hardware limit, not a config.
+#
+# ⚠ AP IS IMPOSSIBLE ON THIS CHIP. mt7601u/init.c:612 does:
+#       wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
+#   A single bit, no AP, no ADHOC, no MESH, and wiphy->iface_combinations is
+#   never set, so `iw phy` will not offer an AP combination either. Adding
+#   NL80211_IFTYPE_AP to that BIT() is not enough either: the driver has no
+#   AP/beacon/start_ap path at all (bss_info_changed exists but there is no
+#   beaconing implementation), so it would accept the interface and then fail
+#   to beacon. Treat MT7601U as a station-only uplink NIC.
+#
+# CHIP 2: MT7612U (0e8d:7612, "MT7612U 802.11a/b/g/n/ac")
+# ------------------------------------------------------
+# This is the one that can actually be an AP, and it is a real upgrade over the
+# on-board CYW43455: 802.11ac, dual band (2.4 + 5 GHz), 2x2.
+# Source evidence -- mt76/mt76x02_util.c:45 lists
+#       BIT(NL80211_IFTYPE_AP)
+# among the supported interface types, so AP mode is implemented, not just
+# declared. Combined with the CYW43455's "cannot run AP+STA concurrently"
+# limitation (see docs/WIFI.md), this dongle is what makes AP+STA possible.
+#
+# ⚠ POWER: the dongle asks for MaxPower=800mA and sits behind an external
+# USB2 hub (2109:3431) on Bus 001. The Pi 4B caps total USB current at 1.2A
+# unless the board is fed by a good 5V/3A supply. Both dongles plus the hub can
+# brown out under load -- if you see the dongle re-enumerate during a scan, use
+# a powered hub. This is a hardware note, not something a config can fix.
+#
+# Dependency chains, so nobody has to guess which symbols matter:
+#   kmod-mt7601u  -> kmod-mac80211, kmod-usb-core, mt7601u-firmware
+#   kmod-mt76x2u  -> kmod-mt76x2-common + kmod-mt76x02-usb
+#                    -> kmod-mt76-core, kmod-mt76x02-common, kmod-mt76-usb
+# All of these are selected by the two CONFIG_PACKAGE_ lines below; the
+# intermediate -common/-usb packages are HIDDEN and must not be listed here.
+CONFIG_PACKAGE_kmod-mt7601u=y
+CONFIG_PACKAGE_kmod-mt76x2u=y
+
+# mac80211 itself: the on-board brcmfmac only pulled in kmod-cfg80211, so
+# kmod-mac80211 is needed for the soft-MAC drivers above. hostapd-common comes
+# along as its dependency, which also gives us the AP userspace.
+CONFIG_PACKAGE_kmod-mac80211=y
+
+# 802.11ac in hostapd is a SEPARATE symbol, and it defaults to n:
+#   package/network/services/hostapd/Config.in:34
+#       config DRIVER_11AC_SUPPORT
+#           bool
+#           default n
+# and package/network/services/hostapd/Makefile:75 turns it into
+#   CONFIG_IEEE80211AC=$(HOSTAPD_IEEE80211AC)
+# i.e. without this line hostapd is compiled without ac support at all, and the
+# MT7612U AP would silently come up as 802.11n regardless of the driver being
+# ac-capable. Must be set explicitly -- nothing selects it automatically.
+CONFIG_DRIVER_11AC_SUPPORT=y
+
+# NOTE on wpad: do NOT switch away from wpad-basic-mbedtls. An earlier draft of
+# this file changed it to wpad-mbedtls on the theory that "basic lacks ac".
+# That was wrong -- ac support comes from DRIVER_11AC_SUPPORT above, not from
+# the wpad variant. Switching variants would swap out the wifi binary that
+# currently carries our ONLY remote path (the STA uplink to Xiaomi_hn1001) for
+# no benefit, and build.yml's WiFi guard asserts wpad-basic-mbedtls. Leave it.
