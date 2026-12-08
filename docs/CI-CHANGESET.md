@@ -33,14 +33,16 @@ workflow 文件写入统一返回 **404（不是 403）**。所以 workflow 文�
 ```
 Applying .../package/kernel/mac80211/patches/mt7601u/002-wifi-mt7601u-add-usb-id-0e8d-760c.patch using plaintext:
 patching file drivers/net/wireless/mediatek/mt7601u/usb.c      ← 补丁确实应用成功
-extracted source: build_dir/toolchain-aarch64_cortex-a72_gcc-13.3.0_musl/linux-6.6.144/drivers/net/wireless/mediatek/mt7601u/usb.c
-##[error]0e8d:760c NOT in .../toolchain-.../linux-6.6.144/.../usb.c - the mt7601u patch was silently dropped
+extracted source: build_dir/target-aarch64_cortex-a72_musl/linux-bcm27xx_bcm2711/linux-6.6.144/drivers/net/wireless/mediatek/mt7601u/usb.c
+##[error]0e8d:760c NOT in build_dir/.../linux-6.6.144/.../mt7601u/usb.c - the mt7601u patch was silently dropped
 16:	{ USB_DEVICE(0x0e8d, 0x760a) },
 17:	{ USB_DEVICE(0x0e8d, 0x760b) },
 ```
 
 `find build_dir -path '*mt7601u/usb.c' | head -1` 命中的是
-**`build_dir/toolchain-*/linux-6.6.144/` 下内核自带的同名文件**。
+**`build_dir/target-<arch>_<cpu>_musl/linux-<target>_<subtarget>/linux-6.6.144/`
+下内核自带的同名文件**（本 target 实测值：
+`build_dir/target-aarch64_cortex-a72_musl/linux-bcm27xx_bcm2711/linux-6.6.144`）。
 那份是原始未打补丁的副本（补丁打在 backports 树，不在内核树），
 所以 `grep 0x0e8d, 0x760c` 必然失败，而且 `head -1` 让它稳定复现。
 
@@ -101,8 +103,14 @@ CONFIG_TARGET_ROOTFS_EXT4FS   必须不是 y
 - `KERNEL_PARTSIZE` 从 64 → 256 MiB，为后面扩展（第二个 kernel / 救援载荷）留空间。
 - **代价**：p1 变大后 p2 的起始扇区整体后移，
   `sysupgrade` 会提示 `Partition layout has changed. Full image will be written.`
-  且 **Abort 默认为 YES**，必须交互输入 `n`，或 `-F` 强制，或 `printf 'n\n' | sysupgrade`。
-  详见 `docs/PARTITION.md`。
+  并接着问一句 `Abort (y/N):`。这句来自
+  `target/linux/bcm27xx/base-files/lib/upgrade/platform.sh` 的
+  `ask_bool 0 "Abort" && exit 1` —— **问的是"要不要中止"，默认是 N（不中止）**。
+  又因为 `common.sh` 里 `ask_bool` 只在 `INTERACTIVE=1` 时才读 stdin，
+  而 `sysupgrade` 默认 `INTERACTIVE=0`（只有加 `-i` 才打开），
+  **它在非交互下根本不读输入，直接取默认值继续刷写**。
+  所以：不需要喂任何答案。早期文档说"Abort 默认为 YES、必须喂 `n`"是错的，
+  已按上游源码更正（见 `docs/PARTITION.md` 与第十二节的复盘）。
 - ext4 必须关：`make_ext4fs -l $PARTSIZE`，PARTSIZE=8192 下 root.ext4 会是 ~8.1 GB，
   runner 磁盘和上传都撑不住。实测历史：PARTSIZE=512 时 ext4-sysupgrade 已是 584 MiB。
 - **刻意不断言** `CONFIG_TARGET_IMAGES_GZIP=y`：它的 depends 是
@@ -530,31 +538,39 @@ guard 完全失效。
 
 ### 11.2 只查"某处存在"而不是"每一处都在"
 
-`printf 'n\n' | sysupgrade` 在两个通道各有一行（U 盘通道 + 网络通道），
-两边都必须喂 `n`。用 `grep -q`（`-q` = 存在即成功）只验证了"至少一处"，
-删掉其中一个通道的管道仍然通过。
+这一条原本针对 `printf 'n\n' | sysupgrade` 的两个调用点（U 盘通道 + 网络通道）。
 
-修法：用 `grep -c` 数个数，断言等于预期条数。
+**但那个写法本身后来被证明是错的**（上游 `ask_bool 0 "Abort"` 默认 N、且
+`INTERACTIVE=0` 时根本不读 stdin），两处管道已被删除。这条教训依然成立，
+只是对象换了：现在要保证"两个 `sysupgrade -v` 调用点都在，且谁都不许再挂管道"。
+用 `grep -c '^ *sysupgrade -v'` 数个数（应为 2），并断言
+`grep -c "printf 'n"` 为 0。
 
 ```sh
-P_PIPE=$(grep -cE "^    printf 'n\\\\n' \| sysupgrade -v" "$OTA" || true)
-[ "${P_PIPE:-0}" -lt 2 ] && echo "::error::only ${P_PIPE} of 2 channels feed 'n'"
+N_CALL=$(grep -cE '^\s*sysupgrade -v' "$OTA" || true)
+[ "${N_CALL:-0}" -ne 2 ] && echo "::error::expected 2 sysupgrade call sites, found ${N_CALL}"
+N_PIPE=$(grep -c "printf 'n" "$OTA" || true)
+[ "${N_PIPE:-0}" -ne 0 ] && echo "::error::a piped answer to sysupgrade came back - see the Abort note in the header"
 ```
 
-YAML 里写 `\\\\n` 是有讲究的：YAML 双引号串会把 `\\` 折成 `\`，所以要
-在 shell 里得到正则的 `\\n`（匹配字面反斜杠 + n），YAML 里得写四个斜杠。
-**改完必须用 `yaml.safe_load` 把 `run` 字段打出来看字面值**，别靠肉眼
-数斜杠 —— 这个坑我踩了两轮。
+注意这条断言的方向已经**反过来**了。旧版要证明"两个通道都喂了 `n`"，
+新版要证明"没有任何通道喂答案"。后者才是对的，理由见本文件关于
+`ask_bool 0 "Abort"` 的更正。
 
 ### 11.3 两个独立 grep 各查各的（拆开就失去关联）
+
+这一条讲的仍然是一个真实陷阱，只是适用对象变了。
 
 早先的写法是两个 grep：一个找 `printf 'n`，一个找 `sysupgrade -v`。
 看着是"两个必要条件都检查了"，实际它们可以在**不同行**分别满足：
 把 U 盘通道的 `printf` 删掉后，`sysupgrade -v` 仍能在**网络通道**那行
-匹配到，两个 grep 都成功，guard 通过 —— 而 U 盘通道已经不喂 `n` 了。
+匹配到，两个 grep 都成功 —— 于是"U 盘通道也喂了 n"这个结论是假的。
 
-修法：一次匹配**完整管道**（`printf ... | sysupgrade`），不要拆。关联
-关系本身才是要验证的东西。
+**现在这个陷阱平移到了"计数"上**：用 `grep -c 'sysupgrade -v'` 数出 2，
+并不代表两处都是同一个通道里的正确调用 —— 注释里提一句
+`sysupgrade -v` 也会被算进去。所以计数要锚定行首缩进与命令位置
+（`^\s*sysupgrade -v`），并且与"没有管道"的断言**成对**使用：
+单看任何一个都可能被误满足。
 
 ### 11.4 成功信息无条件打印
 
@@ -689,9 +705,11 @@ got=$(printf '%s' "$got" | tr -d '\\')
 
 ### 12.5 验证"喂 n"真的送达了
 
-`printf 'n\n' | sysupgrade -v` 这条管道的作用是回答 sysupgrade 的
-`Partition layout has changed` 提示（默认答案是 **Abort**）。不喂 `n`
-等于白刷。要证明它真的送达，用 shim 拦 `sysupgrade` 并记录 stdin：
+这一节演示"证明某个 stdin 应答真的送达"的手法。**当前脚本已不再向
+`sysupgrade` 喂任何应答**（上游 `ask_bool 0 "Abort"` 默认 N，且
+`INTERACTIVE=0` 时 ask_bool 不读 stdin），方法保留、结论作废。
+真正要证明的变成了"没有管道"：`grep -c "printf 'n"` 必须为 0。
+下面的 shim 依然有用——正好证实"根本没有东西写进 stdin"：
 
 ```sh
 #!/bin/sh
