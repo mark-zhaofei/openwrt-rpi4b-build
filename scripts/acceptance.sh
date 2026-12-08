@@ -48,7 +48,12 @@ else
 fi
 echo
 echo "  当前分区表："
-lsblk 2>/dev/null | sed 's/^/    /' || cat /proc/partitions | sed 's/^/    /'
+if command -v lsblk >/dev/null 2>&1; then
+  lsblk | sed 's/^/    /'
+else
+  echo "    (本镜像没有 lsblk，用 /proc/partitions)"
+  cat /proc/partitions | sed 's/^/    /'
+fi
 echo
 
 # ---------- 2. USB 存储（救援盘前提） ----------
@@ -106,13 +111,25 @@ if [ -n "$T" ]; then
     *function*) ok "function tracer 可用" ;;
     *) bad "function tracer 缺失" ;;
   esac
-  if [ -s "$T/kprobe_events" ] || [ -n "$(cat "$T/available_filter_functions" 2>/dev/null | head -1)" ]; then
-    ok "kprobe 可用（可动态插桩）"
+  if [ -s "$T/available_filter_functions" ]; then
+    ok "available_filter_functions 非空（$(wc -l < "$T/available_filter_functions") 个可插桩函数）"
   else
-    bad "kprobe 不可用"
+    bad "available_filter_functions 为空 —— CONFIG_KERNEL_FUNCTION_TRACER 可能没生效"
   fi
-  HIST=$(ls "$T/events" 2>/dev/null | grep -c 'hist' || true)
-  [ "$HIST" -ge 0 ] && ok "event hist triggers 目录存在"
+  # kprobe: 空的 kprobe_events 是正常的（还没有人注册事件）；
+  # 真正可靠的判据是内核里有 register_kprobe 这个符号。
+  if grep -q ' T register_kprobe$' /proc/kallsyms 2>/dev/null; then
+    ok "kprobe 已编译进内核（register_kprobe 在 kallsyms 中）"
+  else
+    bad "kprobe 未编译进内核（kallsyms 无 register_kprobe）"
+  fi
+  # hist triggers 的硬判据：每个 event 目录下应有可写的 trigger 文件
+  # （CONFIG_HIST_TRIGGERS 关掉时该文件不存在）。sched_switch 一定存在。
+  if [ -e "$T/events/sched/sched_switch/trigger" ]; then
+    ok "hist triggers 可用（trigger 文件存在）"
+  else
+    bad "hist triggers 不可用（events/sched/sched_switch/trigger 缺失）"
+  fi
 fi
 
 if command -v perf >/dev/null 2>&1; then
@@ -199,36 +216,79 @@ echo
 
 # ---------- 5. 无线（两颗 USB 网卡 + 板载） ----------
 echo "--- 5. 无线 ---"
-echo "  lsusb 中的无线设备："
-lsusb 2>/dev/null | grep -Ei 'mediatek|ralink|0e8d|148f|wireless|802.11' | sed 's/^/    /' || echo "    (无)"
+# lsusb 来自 usbutils。若没编进去，退回到 sysfs 里的 vid:pid 目录名。
+USB_OK=1
+if command -v lsusb >/dev/null 2>&1; then
+  echo "  lsusb 中的无线设备："
+  lsusb 2>/dev/null | grep -Ei 'mediatek|ralink|0e8d|148f|wireless|802\.11' | sed 's/^/    /' || echo "    (无匹配)"
+else
+  USB_OK=0
+  warn "lsusb 缺失（usbutils 未编入），改用 sysfs 枚举 USB 设备"
+  echo "  sysfs 中的 USB 设备（idVendor:idProduct）："
+  for d in /sys/bus/usb/devices/*/idVendor; do
+    [ -f "$d" ] || continue
+    p="${d%/idVendor}"
+    echo "    $(cat "$d"):$(cat "$p/idProduct" 2>/dev/null)  $(cat "$p/product" 2>/dev/null)"
+  done | sed 's/^/  /'
+fi
 
-MT7601=$(lsusb 2>/dev/null | grep -c '0e8d:760c' || true)
-if [ "$MT7601" -gt 0 ]; then
+# 统一的「这个 USB id 在不在」判据：lsusb 有就用它，否则查 sysfs
+usb_has() {
+  if [ "$USB_OK" -eq 1 ]; then
+    lsusb 2>/dev/null | grep -qi "$1"
+  else
+    [ -e "/sys/bus/usb/devices/"*"/idVendor" ] || return 1
+    grep -qsxi "${1%%:*}" /sys/bus/usb/devices/*/idVendor 2>/dev/null &&
+      grep -qsxi "${1##*:}" /sys/bus/usb/devices/*/idProduct 2>/dev/null
+  fi
+}
+
+if usb_has '0e8d:760c'; then
   ok "检测到 0e8d:760c (MT7601U)"
   if lsmod 2>/dev/null | grep -q mt7601u || [ -d /sys/module/mt7601u ]; then
     ok "mt7601u 驱动已加载"
-    iw dev 2>/dev/null | grep -A2 'Interface' | grep -qi wlan && ok "已创建无线接口" || bad "驱动加载但没建出接口"
+    if command -v iw >/dev/null 2>&1 && iw dev 2>/dev/null | grep -q 'Interface'; then
+      ok "已创建无线接口"
+    elif [ -d /sys/class/ieee80211 ]; then
+      ok "已有 wiphy（/sys/class/ieee80211 非空）"
+    else
+      bad "驱动加载但没建出接口 —— 见下面的 dmesg"
+    fi
   else
     bad "mt7601u 驱动未加载 —— 补丁或 CONFIG_PACKAGE_kmod-mt7601u 出问题"
   fi
-  dmesg 2>/dev/null | grep -i 'mt7601u' | tail -5 | sed 's/^/      /'
+  dmesg 2>/dev/null | grep -i 'mt7601u' | tail -6 | sed 's/^/      /'
 else
   warn "未检测到 0e8d:760c（可能没插）"
 fi
 
-MT7612=$(lsusb 2>/dev/null | grep -c '0e8d:7612' || true)
-if [ "$MT7612" -gt 0 ]; then
+if usb_has '0e8d:7612'; then
   ok "检测到 0e8d:7612 (MT7612U，可做 AP)"
-  lsmod 2>/dev/null | grep -q mt76x2u && ok "mt76x2u 驱动已加载" || bad "mt76x2u 驱动未加载"
+  if lsmod 2>/dev/null | grep -q mt76x2u || [ -d /sys/module/mt76x2u ]; then
+    ok "mt76x2u 驱动已加载"
+  else
+    bad "mt76x2u 驱动未加载 —— CONFIG_PACKAGE_kmod-mt76x2u 没生效"
+  fi
+  dmesg 2>/dev/null | grep -Ei 'mt76x2u|mt76x02' | tail -6 | sed 's/^/      /'
 else
   warn "未检测到 0e8d:7612（可能没插）"
 fi
 
 echo "  当前无线接口："
-iw dev 2>/dev/null | sed 's/^/    /' || echo "    (iw 不可用或无接口)"
+if command -v iw >/dev/null 2>&1; then
+  OUT=$(iw dev 2>/dev/null)
+  [ -n "$OUT" ] && echo "$OUT" | sed 's/^/    /' || echo "    (iw 无输出，没有 wiphy)"
+else
+  echo "    (本镜像没有 iw，用 /proc/net/wireless)"
+  cat /proc/net/wireless 2>/dev/null | sed 's/^/    /' || echo "    (无)"
+fi
 
 echo "  板载 brcmfmac："
-lsmod 2>/dev/null | grep -q brcmfmac && ok "brcmfmac 已加载" || bad "brcmfmac 未加载 —— 板载 WiFi 不可用"
+if lsmod 2>/dev/null | grep -q brcmfmac || [ -d /sys/module/brcmfmac ]; then
+  ok "brcmfmac 已加载"
+else
+  bad "brcmfmac 未加载 —— 板载 WiFi 不可用"
+fi
 
 echo
 
