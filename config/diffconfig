@@ -5,7 +5,12 @@
 # ---- Target: bcm27xx / bcm2711 / rpi-4 --------------------------------
 CONFIG_TARGET_bcm27xx=y
 CONFIG_TARGET_bcm27xx_bcm2711=y
-CONFIG_TARGET_DEVICE_bcm27xx_bcm2711_DEVICE_rpi-4=y
+# 符号名不要多加 DEVICE_ 前缀。真实落盘形态（已在 artifacts/config.full:58
+# 实测）是 TARGET_<target>_<subtarget>_DEVICE_<device>：
+#     CONFIG_TARGET_bcm27xx_bcm2711_DEVICE_rpi-4=y
+# 写成 CONFIG_TARGET_DEVICE_bcm27xx_bcm2711_DEVICE_rpi-4=y 是 ImageBuilder
+# 那种配置文件的风格，defconfig 遇到不存在的符号只会静默丢弃。
+CONFIG_TARGET_bcm27xx_bcm2711_DEVICE_rpi-4=y
 
 # ---- Root filesystem partition size ----------------------------------
 # Upstream default is 104 MiB (config/Config-images.in: `default 104`),
@@ -152,7 +157,14 @@ CONFIG_PACKAGE_pciutils=y
 CONFIG_PACKAGE_libpci=y
 CONFIG_PACKAGE_pciids=y
 CONFIG_PACKAGE_usbutils=y
-CONFIG_PACKAGE_libusb-1.0-0=y
+# 包名是 libusb-1.0，不是 libusb-1.0-0。
+# 上游 package/libs/libusb/Makefile:28 写的是 `define Package/libusb-1.0`，
+# ABI_VERSION:=0 只是让产出的 .ipk 文件名带 -0 后缀
+# (libusb-1.0-0_<ver>_<arch>.ipk)，Kconfig 符号并不带那个 0。
+# 写成 CONFIG_PACKAGE_libusb-1.0-0=y 会被 defconfig 静默丢弃 —— 因为它根本
+# 不是符号名。usbutils 会通过 DEPENDS:=+libusb-1.0 自己把它拉进来，
+# 但这里仍显式写出，让「usbutils 可用」这件事不依赖隐式依赖。
+CONFIG_PACKAGE_libusb-1.0=y
 CONFIG_PACKAGE_libudev-zero=y
 CONFIG_PACKAGE_usbids=y
 CONFIG_PACKAGE_ethtool=y
