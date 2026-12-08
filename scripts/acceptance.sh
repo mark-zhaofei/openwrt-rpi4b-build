@@ -142,6 +142,27 @@ if command -v ota-upgrade >/dev/null 2>&1; then
   else
     bad "ota-upgrade 没有 --from-usb 分支 —— 装的是旧版，U 盘救不了"
   fi
+
+  # 两个 sysupgrade 调用点都必须在（U 盘通道 + 网络通道）。
+  # 锚行首缩进，注释里提到 "sysupgrade -v" 不算。
+  N_CALL=$(grep -cE '^\s*sysupgrade -v' "$OTA_BIN" 2>/dev/null || true)
+  if [ "${N_CALL:-0}" -eq 2 ]; then
+    ok "ota-upgrade 有 2 个 sysupgrade 调用点（U 盘 + 网络两个通道都在）"
+  else
+    bad "ota-upgrade 的 sysupgrade 调用点是 ${N_CALL:-0} 个，应为 2 个"
+  fi
+
+  # 绝不能再向 sysupgrade 喂 stdin 答案。
+  # 上游 platform.sh 是 `ask_bool 0 "Abort"`（问"要不要中止"，默认 N=不中止），
+  # 而 common.sh 的 ask_bool 只在 INTERACTIVE=1 时才读 stdin，sysupgrade
+  # 默认 INTERACTIVE=0 —— 所以喂进去的字母根本不被读取；而一旦真被读到，
+  # "n" 对 Abort 提问的意思是"是，请中止"，正好与意图相反。
+  N_PIPE=$(grep -c "printf 'n" "$OTA_BIN" 2>/dev/null || true)
+  if [ "${N_PIPE:-0}" -eq 0 ]; then
+    ok "ota-upgrade 没有向 sysupgrade 喂 stdin 答案（正确）"
+  else
+    bad "ota-upgrade 里出现了 ${N_PIPE} 处 printf 'n | sysupgrade —— 该写法已废除，会喂反语义"
+  fi
 fi
 echo
 
