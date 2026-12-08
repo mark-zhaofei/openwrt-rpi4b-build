@@ -57,16 +57,38 @@ CONFIG_TARGET_DEVICE_bcm27xx_bcm2711_DEVICE_rpi-4=y
 # so dropping ext4 would silently disable gzip and ship an uncompressed image.
 # Hence TARGET_IMAGES_GZIP must be forced back on explicitly below.
 #
-# PARTITION SIZE CONSTRAINT (important): PARTSIZE must stay <= the card's
-# usable space after p1. Card = 31166976 KB = 30436 MiB.
-#   64 (p1) + 8192 (p2) = 8256 MiB -> leaves ~22 GiB unpartitioned. Fine.
-# Do NOT set this to a value close to 30436: sysupgrade rewrites the partition
+# PARTITION SIZE CONSTRAINT (important): p1 + p2 must stay <= the card's
+# usable space. Card = 31166976 KB = 30436 MiB.
+#   256 (p1) + 8192 (p2) = 8448 MiB -> leaves ~21.4 GiB unpartitioned. Fine.
+# Do NOT set p2 to a value close to 30436: sysupgrade rewrites the partition
 # table, and a p2 that overruns the card fails mid-write with no partition
 # table left (see the partx -d/-a window described in docs/PARTITION.md).
 #
-# Side effect worth knowing: /overlay is not a separate partition -- it is a
-# loop-mounted region *inside* p2 sharing space with the squashfs, so it
-# grows by the difference (p2 minus squashfs minus ext4 metadata).
+# /boot ("kernel partition") is sized by TARGET_KERNEL_PARTSIZE, which is a
+# DIFFERENT symbol from TARGET_ROOTFS_PARTSIZE above -- easy to conflate.
+#   config/Config-images.in:
+#     config TARGET_KERNEL_PARTSIZE
+#       int "Kernel partition size (in MiB)"
+#       depends on USES_BOOT_PART
+#       default 64 if TARGET_bcm27xx        <- this is what we are overriding
+#       default 16
+# It is consumed by target/linux/bcm27xx/image/Makefile as
+#   FAT32_BLOCKS=$(CONFIG_TARGET_KERNEL_PARTSIZE)*1024*1024/1024
+# and passed to gen_rpi_sdcard_img.sh, so it is the actual FAT32 size of p1.
+#
+# Measured on the board before this change: p1 = 64 MiB with 19.6 MiB used,
+# kernel8.img alone being 12.8 MiB. 256 MiB gives 4x headroom for:
+#   * DEBUG_INFO_BTF (~1.5-3 MiB extra, on top of the 12.8 MiB kernel)
+#   * keeping a previous kernel8.img around for rollback
+#   * dtb/overlays growth
+# Do NOT go much below 256 if you plan to enable CONFIG_DEBUG_INFO (full
+# DWARF), which can take the kernel to 30-50 MiB.
+#
+# !! WARNING: changing p1 shifts p2's start sector. gen_rpi_sdcard_img.sh
+# computes offsets sequentially via ptgen, so 64->256 moves p2 by +192 MiB
+# and every byte after it. Existing SD contents are NOT preserved; this needs
+# a full image write, not a partition-level sysupgrade. Do rescue media first.
+CONFIG_TARGET_KERNEL_PARTSIZE=256
 CONFIG_TARGET_ROOTFS_PARTSIZE=8192
 # Drop the ext4 rootfs images: they would be ~8.1 GB at this partition size,
 # and this board uses squashfs + overlay. See the block above for the evidence.
@@ -333,3 +355,292 @@ CONFIG_DRIVER_11AC_SUPPORT=y
 # the wpad variant. Switching variants would swap out the wifi binary that
 # currently carries our ONLY remote path (the STA uplink to Xiaomi_hn1001) for
 # no benefit, and build.yml's WiFi guard asserts wpad-basic-mbedtls. Leave it.
+
+# ======================================================================
+# USB mass storage (U-disk support)
+# ======================================================================
+#
+# WHY THIS IS NEEDED
+# ------------------
+# Measured on the board (2026-08-12): a USB stick plugged into the powered hub
+# never appears in /proc/partitions, and `find /lib/modules -name usb-storage*`
+# returns nothing. The stock image simply does not ship the USB storage stack,
+# so there is no block device to mount and no way to prepare rescue media from
+# the board itself. `opkg install kmod-usb-storage` cannot fix it either: the
+# whole kmod feed is pinned to kernel = 6.6.144~f99b5a30... while this self-
+# built firmware reports ~a26acad5..., so opkg rejects it as "incompatible with
+# the architectures configured" (same root cause as the WiFi kmods above).
+#
+# DEPENDENCY CHAIN (verified against package/kernel/linux/modules/*.mk,
+# not guessed -- a wrong symbol here is silently dropped by defconfig):
+#   kmod-usb-storage      -> +kmod-scsi-core              (EXPLICIT depends)
+#                            (usb.mk: DEPENDS:=+kmod-scsi-core, KCONFIG=CONFIG_USB_STORAGE)
+#   kmod-scsi-core        -> scsi_mod + scsi_common + sd_mod   (block.mk)
+#   kmod-usb-storage-uas  -> +kmod-usb-storage            (EXPLICIT depends)
+#   kmod-fs-vfat          -> pulls nls-base + nls-cp437 + nls-iso8859-1 + nls-utf8
+#                            (fs.mk: $(call AddDepends/nls,cp437 iso8859-1 utf8))
+#   kmod-nls-base         -> CONFIG_NLS                   (nls.mk)
+#
+# AUTOLOAD (from the same .mk files, so a plugged stick is bound automatically
+# without any userspace helper):
+#   scsi_mod scsi_common sd_mod  -> AutoLoad,40
+#   fat vfat                     -> AutoLoad,30
+#   usb-storage / uas            -> AutoProbe
+#
+# kmod-fs-f2fs is already present in this image (the overlay runs on f2fs),
+# so it is not repeated here.
+#
+# dosfstools provides mkfs.vfat/dosfsck. Measured: the stock image has NEITHER
+# (mkfs.vfat, mkfs.fat, mcopy, mdir, parted, fdisk, sfdisk are all missing;
+# only mkfs.f2fs and partx exist). Without mkfs.vfat a stick cannot be
+# re-partitioned from the board, only dd'd from a prebuilt image.
+CONFIG_PACKAGE_kmod-usb-storage=y
+CONFIG_PACKAGE_kmod-usb-storage-uas=y
+CONFIG_PACKAGE_kmod-scsi-core=y
+CONFIG_PACKAGE_kmod-fs-vfat=y
+CONFIG_PACKAGE_dosfstools=y
+# e2fsprogs for resize2fs (only matters if an ext4 image is ever used); kept
+# out on purpose -- this board is squashfs+overlay and every extra package is
+# rootfs space. Add it back if you switch to ext4.
+
+# ======================================================================
+# Kernel observability: eBPF / XDP / ftrace / perf
+# ======================================================================
+#
+# WHY (measured on the board 2026-08-12, not read from a config file)
+# ---------------------------------------------------------------------
+# Three assumptions were wrong when this section was first drafted, and the
+# board disproved all of them. Do NOT judge kernel capability by reading
+# target/linux/generic/config-6.6 -- that file is only the *baseline* and is
+# overwritten later in the merge. Read the running board:
+#
+#   1. generic config says "# CONFIG_KALLSYMS is not set", but the board
+#      reports 37083 symbols WITH addresses (kptr_restrict=0). KALLSYMS is
+#      actually y because KERNEL_KALLSYMS in config/Config-kernel.in defaults
+#      to y when !SMALL_FLASH -- and bcm27xx is not SMALL_FLASH.
+#   2. generic config says "# CONFIG_XDP_SOCKETS is not set", which was read
+#      as "no XDP". Wrong: XDP_SOCKETS only gates the AF_XDP *socket* family.
+#      The board has 87 xdp symbols including bpf_prog_run_generic_xdp,
+#      xdp_do_redirect, bpf_xdp_adjust_head/tail and bpf_prog_test_run_xdp.
+#   3. What the board genuinely LACKS (verified by symbol count = 0):
+#      cls_bpf / act_bpf, kprobes (register_kprobe absent), ftrace
+#      (/sys/kernel/debug/tracing absent), perf (perf_event_paranoid absent),
+#      BTF (/sys/kernel/btf/vmlinux absent). Those are what we add here.
+#
+# MECHANISM (include/kernel-build.mk:117) -- every CONFIG_KERNEL_* line in
+# .config is copied into the kernel .config with the KERNEL_ prefix stripped:
+#   awk '/^(#[[:space:]]+)?CONFIG_KERNEL/{sub("CONFIG_KERNEL_","CONFIG_");print}'
+# So CONFIG_KERNEL_FTRACE=y -> CONFIG_FTRACE=y in the kernel build.
+#
+# !! TRAP 1: a symbol that is not *defined* in config/Config-kernel.in is
+# SILENTLY DROPPED by `make defconfig` -- no warning, no error, it just is not
+# in the resulting .config. Verified absent from Config-kernel.in:
+#   NET_CLS_BPF, NET_ACT_BPF, NET_SCH_INGRESS, NET_CLS_ACT, UPROBES,
+#   KALLSYMS_ALL, STACK_TRACER, BPF_SYSCALL, BPF_JIT
+# Therefore they must NOT be written as CONFIG_KERNEL_* here. The tc/packet
+# scheduler ones are enabled the supported way, by selecting the kmod whose
+# KCONFIG declares them (see the package section below). Writing them as
+# CONFIG_KERNEL_* would look right and do nothing.
+
+# ---- ftrace / function tracer ----------------------------------------
+# All four names ARE defined in Config-kernel.in:361-383, so these survive.
+# DEBUG_INFO remains on (KERNEL_DEBUG_INFO defaults y when !SMALL_FLASH), it is
+# only the REDUCED variant we must avoid -- see the BTF note below.
+CONFIG_KERNEL_FTRACE=y
+CONFIG_KERNEL_FUNCTION_TRACER=y
+CONFIG_KERNEL_FUNCTION_GRAPH_TRACER=y
+CONFIG_KERNEL_DYNAMIC_FTRACE=y
+# syscall tracing + default tracers (context switches, etc.) -- makes the
+# board usable for "what is the kernel doing" without any extra binary.
+CONFIG_KERNEL_FTRACE_SYSCALLS=y
+CONFIG_KERNEL_ENABLE_DEFAULT_TRACERS=y
+# hist triggers: aggregate trace events into on-the-fly histograms from
+# debugfs, i.e. useful latency/queue-depth stats with no host tooling.
+CONFIG_KERNEL_HIST_TRIGGERS=y
+
+# ---- kprobes / BPF events ---------------------------------------------
+# KERNEL_KPROBES selects KERNEL_FTRACE and KERNEL_PERF_EVENTS itself
+# (Config-kernel.in:545) -- spelled out anyway so the dependency is visible
+# in this file rather than hidden in a select.
+CONFIG_KERNEL_PERF_EVENTS=y
+CONFIG_KERNEL_KPROBES=y
+CONFIG_KERNEL_KPROBE_EVENTS=y
+# BPF_EVENTS is what allows a BPF program to attach to kprobe/uprobe/
+# tracepoint and to use BPF_MAP_TYPE_PERF_EVENT_ARRAY for shipping data back
+# to userspace. Without it, bpftool can load a program but cannot attach it
+# to a kernel probe -- i.e. no packet-timing work at probe points.
+CONFIG_KERNEL_BPF_EVENTS=y
+
+# ---- perf_event_open (userspace profiling) ---------------------------
+# Enables the syscall itself; the perf *binary* is a separate package below.
+# Deliberately NOT setting KERNEL_PROFILING: that is the legacy OProfile
+# switch and buys nothing on aarch64.
+
+# ---- AF_XDP sockets --------------------------------------------------
+# Enables the AF_XDP socket family, i.e. a userspace program owning a queue
+# with a UMEM ring, so packets skip the skb path entirely. XDP itself works
+# without it; this is the zero-copy data plane hook.
+#
+# Correction, because the first draft of this note was inaccurate: there are
+# NO xsk_* binaries in the OpenWrt xdp-tools package. package/network/utils/
+# xdp-tools/Makefile installs exactly three executables -- xdp-filter,
+# xdp-loader, xdpdump (Makefile:142-145) -- and the upstream xsk_* example
+# tools are not built or packaged. So this symbol does not "feed xsk_*";
+# what it buys is (a) libxdp's AF_XDP code paths being usable at runtime and
+# (b) the ability to write your own AF_XDP receiver later without a kernel
+# rebuild. Costs a little kernel size, breaks nothing.
+CONFIG_KERNEL_XDP_SOCKETS=y
+
+# ---- BTF: DELIBERATELY NOT ENABLED (and this is not laziness) --------
+# CONFIG_KERNEL_DEBUG_INFO_BTF looks like the obvious "BPF CO-RE support"
+# switch, but it has a dependency chain that makes it expensive and, worse,
+# easy to break silently:
+#   Config-kernel.in:446  depends on KERNEL_DEBUG_INFO && !KERNEL_DEBUG_INFO_REDUCED
+#   Config-kernel.in:472  KERNEL_DEBUG_INFO_REDUCED defaults to **y**
+# So `CONFIG_KERNEL_DEBUG_INFO_BTF=y` alone is DROPPED by defconfig unless
+# DEBUG_INFO_REDUCED is turned off as well. Turning it off inflates vmlinux
+# with full DWARF, and BTF conversion then runs pahole (dwarves) over it --
+# on a 4-core GitHub runner that is tens of minutes and a much larger
+# vmlinux for the sole benefit of CO-RE relocatable BPF programs.
+#
+# What we get without it: hand-written BPF (clang -target bpf) and bpftool
+# work fine; only CO-RE (`vmlinux.h` + preserve_access_index) needs BTF.
+# If CO-RE is genuinely needed later, add BOTH lines together and expect the
+# build to get noticeably longer:
+#   # CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set
+#   CONFIG_KERNEL_DEBUG_INFO_BTF=y
+
+# ======================================================================
+# Kernel observability: PACKAGES
+# ======================================================================
+#
+# TRAP 2 (the reason the board could not run tc bpf at all): iproute2 and
+# bpftool are MULTI-VARIANT packages and the DEFAULT variant is the crippled
+# one. package/network/utils/iproute2/Makefile:
+#   ip-tiny   DEFAULT_VARIANT:=1  PROVIDES:=ip  (no libbpf)
+#   ip-full                       PROVIDES:=ip  DEPENDS:=+libnl-tiny +libbpf
+#   tc-tiny   DEFAULT_VARIANT:=1  PROVIDES:=tc  DEPENDS:=+kmod-sched-core
+#   tc-bpf                        PROVIDES:=tc  DEPENDS:=+kmod-sched-core +libbpf
+#   tc-full                       PROVIDES:=tc  ... +libbpf +libxtables
+# Measured on the board: /sbin/tc contains no 'bpf'/'cls_bpf'/'act_bpf'
+# string at all (it is tc-tiny), and `ip link set dev X xdp ...` fails with
+# "No ELF library support compiled in" (it is ip-tiny). Opening NET_CLS_BPF in
+# the kernel would not have helped: with tc-tiny there is no way to load the
+# program. Selecting the -full variant is therefore mandatory, not cosmetic.
+#
+# ⚠ THE PART THAT IS EASY TO MISS: the tiny variants are DEFAULT_VARIANT:=1,
+#   so `make defconfig` turns them on BY ITSELF. Confirmed against the last
+#   real build (artifacts/config.buildinfo from the shipped run):
+#       CONFIG_PACKAGE_ip-tiny=y
+#       CONFIG_PACKAGE_tc-tiny=y
+#   Just adding ip-full/tc-full=y would therefore leave BOTH variants enabled.
+#   They are not declared as CONFLICTS of each other, and each ships its own
+#   ALTERNATIVES entry competing for the same symlink target:
+#       ip-tiny  200:/sbin/ip:/usr/libexec/ip-tiny
+#       ip-full  300:/sbin/ip:/usr/libexec/ip-full
+#       tc-tiny  200:/sbin/tc:/usr/libexec/tc-tiny
+#       tc-full  400:/sbin/tc:/usr/libexec/tc-full
+#   Higher priority usually wins, but relying on that is a coin-flip we would
+#   only discover after flashing. So turn the tiny variants OFF explicitly
+#   and let -full be the only owner of /sbin/ip and /sbin/tc.
+CONFIG_PACKAGE_ip-tiny=n
+CONFIG_PACKAGE_tc-tiny=n
+CONFIG_PACKAGE_ip-full=y
+CONFIG_PACKAGE_tc-full=y
+
+# kmod-sched-bpf declares the kernel symbols we cannot write above:
+#   netsupport.mk:813  KCONFIG:=CONFIG_NET_CLS_BPF CONFIG_NET_ACT_BPF
+#   FILES:= net/sched/cls_bpf.ko act_bpf.ko, AUTOLOAD 72
+# This is the ONLY correct way to get cls_bpf/act_bpf into this kernel.
+CONFIG_PACKAGE_kmod-sched-bpf=y
+# kmod-sched-core declares CONFIG_NET_SCHED, CONFIG_NET_SCH_INGRESS,
+# CONFIG_NET_CLS_ACT, CONFIG_NET_CLS_BASIC/FW/U32, CONFIG_NET_ACT_GACT/...
+# (netsupport.mk:716). tc-full depends on it, but list it explicitly so the
+# intent survives a future cleanup of that dependency.
+CONFIG_PACKAGE_kmod-sched-core=y
+
+# bpftool: inspect/map/prog dump and attach. bpftool-minimal is the default
+# variant and DEPENDS:=+libelf only; bpftool-full adds libbfd+libopcodes for
+# jited-code disassembly. Minimal is enough for load/attach/map inspection
+# and keeps the rootfs smaller -- the disassembler is a host-side luxury.
+# It is DEFAULT_VARIANT:=1 (Makefile:44), so it comes on by itself; -full is
+# pinned to n here so the two ALTERNATIVES entries never contest
+# /usr/sbin/bpftool (minimal 200 vs full 300). If disassembly is ever wanted,
+# flip these two lines together.
+CONFIG_PACKAGE_bpftool-full=n
+CONFIG_PACKAGE_bpftool-minimal=y
+
+# perf: needs libelf + libdw + libtraceevent + libpthread + librt + objdump,
+# and hard-depends on @KERNEL_PERF_EVENTS (package/devel/perf/Makefile:29),
+# which is why KERNEL_PERF_EVENTS above is not optional. This is the largest
+# single addition in this section (~10+ MiB with its libraries); it is what
+# makes perf_event_open actually usable for sampling.
+CONFIG_PACKAGE_perf=y
+
+# Trace/timing helpers that pair with the kernel side. trace-cmd drives
+# tracefs from the command line, ply is a tiny eBPF-based tracer that needs
+# no clang at runtime -- handy on a board without a toolchain.
+CONFIG_PACKAGE_trace-cmd=y
+CONFIG_PACKAGE_ply=y
+
+# ethtool is already selected earlier in this file (line ~158) and is a
+# build.yml package requirement; it is what makes XDP/queue/ring debugging on
+# bcmgenet practical (`ethtool -S`, `-g`, `-G`, `-L`). Deliberately NOT
+# repeated here -- a duplicate CONFIG_PACKAGE_ethtool=y line is harmless but
+# makes `grep -c` based reasoning about this file wrong.
+
+# ---- xdp-tools (and the LLVM price it drags in) -----------------------
+# ⚠ There is NO package called "xdp-tools". That is only the SOURCE DIRECTORY
+#   name (package/network/utils/xdp-tools/Makefile). The four things it
+#   actually builds are:
+#       libxdp, xdp-filter, xdp-loader, xdpdump      (Makefile:142-145)
+#   Writing CONFIG_PACKAGE_xdp-tools=y is silently dropped by defconfig --
+#   an invalid symbol produces no warning at all. That is exactly the class
+#   of mistake this file's comments are meant to prevent.
+#
+# ⚠ BPF_DEPENDS COST: libxdp DEPENDS:=+libbpf $(BPF_DEPENDS), and
+#   include/bpf.mk:1  BPF_DEPENDS := @HAS_BPF_TOOLCHAIN +@NEED_BPF_TOOLCHAIN
+#   The leading "+" makes NEED_BPF_TOOLCHAIN=y, which feeds
+#   toolchain/Config.in:58  BPF_TOOLCHAIN_BUILD_LLVM -> select USE_LLVM_BUILD,
+#   and USE_LLVM_BUILD is exactly what puts llvm-bpf on the build list:
+#       tools/Makefile:87
+#         tools-$(if $(CONFIG_BUILD_ALL_HOST_TOOLS)$(CONFIG_USE_LLVM_BUILD),y) += llvm-bpf
+#   So the chain is CLOSED -- selecting libxdp is enough, the toolchain gets
+#   built automatically and bpf.mk will find $(STAGING_DIR_HOST)/llvm-bpf/bin.
+#   (Verified this closure specifically, because the failure mode of a
+#   half-open chain here is bpf.mk:82 `$(error ERROR: LLVM/clang version too
+#   old... found: )` -- an obscure error hours into the build.)
+#
+#   Concretely that means LLVM 18.1.7 built from source
+#   (tools/llvm-bpf/Makefile: PKG_VERSION:=18.1.7, LLVM_TARGETS_TO_BUILD=BPF,
+#   LLVM_ENABLE_PROJECTS="clang;lld", LLVM_INSTALL_TOOLCHAIN_ONLY=ON).
+#
+#   It is NOT avoidable via the prebuilt shortcut: HAS_PREBUILT_LLVM_TOOLCHAIN
+#   is `def_bool $(shell, [ -f llvm-bpf/.llvm-version ] && echo y || echo n)`
+#   (toolchain/Config.in:325) -- no such file in this repo, so the prebuilt
+#   branch is dead and the default choice becomes BUILD_LLVM.
+#
+#   AND it is not cached: build.yml deliberately keeps staging_dir out of the
+#   actions cache ("restoring it from cache causes make to rebuild every tool
+#   and binutils fails"), so LLVM is recompiled on every single run. This was
+#   accepted deliberately -- the XDP toolkit is worth a much longer build.
+#
+#   If that ever needs to be undone, drop the four lines below (nothing else
+#   depends on libbpf except ip-full/tc-full, which only need the LIBRARY,
+#   not the compiler). ip-full + bpftool remain fully able to do
+#   `ip link set dev eth0 xdp obj prog.o` without any LLVM.
+CONFIG_PACKAGE_libxdp=y
+CONFIG_PACKAGE_xdp-filter=y
+CONFIG_PACKAGE_xdp-loader=y
+CONFIG_PACKAGE_xdpdump=y
+
+# Correction on ply (verified, because the first draft of this note was wrong):
+# ply does NOT include include/bpf.mk and does NOT need clang at build time --
+# it is a userspace tracer that drives the kernel's BPF VM at runtime. Its
+# Makefile:30-31 carries only CONFIG-level deps, all "@" (no "+"):
+#     @KERNEL_BPF_EVENTS @KERNEL_DYNAMIC_FTRACE @KERNEL_DEBUG_FS
+# plus an arch whitelist that includes aarch64. All three are satisfied
+# above / by default, so ply costs rootfs space and no toolchain.
+#
+# xdpdump replaces `tcpdump` for XDP-dropped traffic and adds libpcap, which
+# the image already has (tcpdump is a build.yml requirement).
