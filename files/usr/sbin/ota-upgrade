@@ -1,62 +1,273 @@
 #!/bin/sh
-# OTA upgrade over WiFi/ethernet — download firmware from GitHub Releases and sysupgrade.
+# Firmware upgrade for this board. Two channels:
+#
+#   A) network (default)   -- pull the latest GitHub Release and sysupgrade
+#   B) USB stick           -- flash an image sitting on a mounted stick
+#
+# Channel B exists because channel A assumes the board can reach GitHub, and
+# the whole reason you might need channel B is that it cannot (bad WiFi
+# config, wrong credentials, router replaced, ...). Keep the two independent:
+# channel B must not touch the network at all.
 #
 # Usage:
-#   ota-upgrade                      # upgrade to latest Release
-#   ota-upgrade --check              # only compare versions, do not flash
-#   ota-upgrade <version|latest>     # upgrade to a specific tag
+#   ota-upgrade                          # A: upgrade to latest Release
+#   ota-upgrade --check                  # A: only compare versions
+#   ota-upgrade <version|latest>         # A: upgrade to a specific tag
+#   ota-upgrade --from-usb [PATH]        # B: flash the image on the stick
+#   ota-upgrade --from-usb --list        # B: list candidate images, do nothing
 #
-# Why Releases: GitHub Actions artifacts need a login token; Releases are
-# publicly downloadable with plain curl from the board itself.
+# --from-usb semantics
+#   PATH may be a .img / .img.gz file, or a directory to search (default:
+#   every mounted filesystem under /mnt, /media, /tmp/mnt, plus /overlay).
+#   The image is verified (gzip integrity + sha256 if a .sha256 sits next to
+#   it), then fed to sysupgrade.
+#
+# !! PARTITION LAYOUT: this firmware raised CONFIG_TARGET_KERNEL_PARTSIZE
+# !! from 64 to 256 MiB, so p2's start sector MOVED. sysupgrade detects this
+# !! and asks "Partition layout has changed. Full image will be written.
+# !! Continue?" with **Abort as the DEFAULT answer** -- i.e. plain Enter
+# !! aborts. Feeding sysupgrade the newline is therefore mandatory, and this
+# !! script does it explicitly via `printf 'n\n' | sysupgrade`. Without that
+# !! the upgrade silently does nothing and you reboot into the old firmware.
 #
 # Steps performed:
-#   1. fetch latest Release tag + asset list from api.github.com
-#   2. download squashfs-sysupgrade image to /tmp and verify sha256
-#   3. run sysupgrade (config is preserved automatically)
+#   A) 1. fetch latest Release tag + asset list from api.github.com
+#      2. download squashfs-sysupgrade image to /tmp and verify sha256
+#      3. run sysupgrade (config is preserved automatically)
+#   B) 1. locate + integrity-check the image on the stick
+#      2. dry run (sysupgrade -T) so a corrupt image fails BEFORE flashing
+#      3. run sysupgrade with the layout-change answer supplied
 #
 # Safety: run `sysupgrade -b /tmp/backup.tar.gz` first and copy it off-board
 # if you want a config backup outside the device.
 
+# set -e 在这里是**故意的**：这是写盘流程，任何一步失败都必须立刻停，
+# 绝不能"出错后继续往下走"去刷 flash。
+#
+# 但要注意：POSIX 规定简单赋值的退出码等于命令替换的退出码，所以
+# `size=$(wc -c < "$img")` 在文件不可读时会让 set -e 直接终止整个脚本，
+# 连后面的 "ERROR: ..." 都打不出来（实测 dash/bash 一致）。因此凡是
+# **探测性质的取值**（wc/find/grep/cat）一律显式 `|| true`，让脚本自己
+# 判断空值并走正常的错误分支；只有真正的动作（gzip -t / sysupgrade）才
+# 让 set -e 生效。
 set -e
 REPO="mark-zhaofei/openwrt-rpi4b-build"
 ASSET="openwrt-bcm27xx-bcm2711-rpi-4-squashfs-sysupgrade.img.gz"
 API="https://api.github.com/repos/${REPO}/releases"
 
-MODE="${1:-latest}"
+# ---------------------------------------------------------------------------
+# channel B: USB stick
+# ---------------------------------------------------------------------------
+
+# Directories that can hold a mounted stick. Deliberately a fixed list and not
+# `find /` -- a board-wide find would walk /overlay, /rom and /proc, be slow,
+# and could match an unrelated .img left in /tmp by an earlier failed run.
+USB_DIRS="/mnt /media /tmp/mnt /run/media /overlay"
+
+usb_find_images() {
+    for d in $USB_DIRS; do
+        [ -d "$d" ] || continue
+        find "$d" -maxdepth 3 -type f \
+             \( -name '*sysupgrade*.img' -o -name '*sysupgrade*.img.gz' \
+                -o -name '*factory*.img'   -o -name '*factory*.img.gz' \) \
+             2>/dev/null || true
+    done
+    return 0
+}
+
+usb_check_image() {
+    img="$1"
+    [ -f "$img" ] || { echo "ERROR: not a file: $img"; return 1; }
+    # `|| true` + 空值自检：文件在但读不了（坏扇区、权限、被拔掉）时，
+    # 裸赋值会被 set -e 掐死，用户只看到一行 sh 的错误就退出了。
+    size=$(wc -c < "$img" 2>/dev/null || true)
+    if [ -z "$size" ]; then
+        echo "ERROR: cannot read $img (unreadable / bad sector / pulled out?)"
+        return 1
+    fi
+    echo "    size : $size bytes ($((size / 1024 / 1024)) MiB)"
+    case "$img" in
+        *.gz)
+            # Real integrity test, not just a header sniff. `gzip -t` reads the
+            # whole stream and catches a truncated copy, which is the common
+            # outcome of pulling a stick out too early.
+            if ! gzip -t "$img" 2>/dev/null; then
+                echo "ERROR: gzip integrity check FAILED - the copy is truncated or corrupt"
+                return 1
+            fi
+            echo "    gzip : OK (full stream verified)"
+            ;;
+    esac
+    # sha256 if a sidecar file exists. Accept both `x.img.sha256` and a
+    # combined `sha256sums.txt` in the same directory.
+    sidecar="${img}.sha256"
+    if [ -f "$sidecar" ]; then
+        want=$(awk '{print $1}' "$sidecar" 2>/dev/null | head -1 || true)
+        got=$(sha256sum "$img" 2>/dev/null | awk '{print $1}' || true)
+        # GNU coreutils 在"文件名含反斜杠/换行"时会在哈希前加一个 '\' 作为
+        # 转义标记（实测 Git Bash 处理 C:\... 路径就是这样，哈希值本身完全
+        # 正确，只多一个前缀）。板子上是 /mnt/... 无反斜杠，通常不会出现；
+        # 但剥掉它零风险 —— sha256 是十六进制，不可能以 '\' 开头。
+        want=$(printf '%s' "$want" | tr -d '\\')
+        got=$(printf '%s' "$got" | tr -d '\\')
+        if [ -z "$want" ] || [ -z "$got" ]; then
+            echo "ERROR: could not compute/read sha256 for $img"
+            return 1
+        fi
+        [ "$want" = "$got" ] || { echo "ERROR: sha256 mismatch (want $want got $got)"; return 1; }
+        echo "    sha256: OK ($got)"
+    elif [ -f "$(dirname "$img")/sha256sums.txt" ]; then
+        if grep -q "$(basename "$img")" "$(dirname "$img")/sha256sums.txt" 2>/dev/null; then
+            ( cd "$(dirname "$img")" && grep "$(basename "$img")" sha256sums.txt | sha256sum -c - >/dev/null 2>&1 ) \
+                && echo "    sha256: OK (from sha256sums.txt)" \
+                || { echo "ERROR: sha256 mismatch per sha256sums.txt"; return 1; }
+        fi
+    else
+        echo "    sha256: (no sidecar, skipped)"
+    fi
+    return 0
+}
+
+usb_resolve_target() {
+    p="$1"
+    if [ -n "$p" ] && [ -f "$p" ]; then echo "$p"; return 0; fi
+    if [ -n "$p" ] && [ -d "$p" ]; then
+        # newest image in that directory
+        find "$p" -maxdepth 3 -type f \
+             \( -name '*sysupgrade*.img' -o -name '*sysupgrade*.img.gz' \
+                -o -name '*factory*.img'   -o -name '*factory*.img.gz' \) \
+             2>/dev/null | sort | tail -1 || true
+        return 0
+    fi
+    # nothing given: pick the newest across the default locations
+    usb_find_images | sort | tail -1 || true
+}
+
+ota_from_usb() {
+    arg="$1"
+    if [ "$arg" = "--list" ]; then
+        echo "==> candidate images on mounted filesystems"
+        n=0
+        for i in $(usb_find_images); do
+            n=$((n + 1))
+            b=$(wc -c < "$i" 2>/dev/null || true)
+            [ -n "$b" ] || b="?"
+            printf '  %2d) %-60s %s\n' "$n" "$i" "$b B"
+        done
+        [ "$n" -gt 0 ] || echo "  (none found under: $USB_DIRS)"
+        echo
+        echo "  Mount a stick first if this is empty:"
+        echo "    mkdir -p /mnt/usb && mount -t vfat /dev/sda1 /mnt/usb"
+        return 0
+    fi
+
+    echo "==> locating image on USB (no network used)"
+    IMG=$(usb_resolve_target "$arg")
+    if [ -z "$IMG" ]; then
+        echo "ERROR: no firmware image found."
+        echo "       searched: $USB_DIRS"
+        echo "       plug the stick in, then check 'block info' or:"
+        echo "         cat /proc/partitions     # look for sda/sda1"
+        echo "         mount -t vfat /dev/sda1 /mnt/usb"
+        return 1
+    fi
+    echo "    image: $IMG"
+    usb_check_image "$IMG" || return 1
+
+    # Dry run first. sysupgrade -T opens the archive and checks the metadata
+    # without touching flash, so a wrong architecture or a half-written image
+    # dies here instead of after the partitions are gone.
+    echo "==> dry run (sysupgrade -T), nothing is written yet"
+    if ! sysupgrade -T "$IMG"; then
+        echo "ERROR: sysupgrade rejected the image in dry run - NOT flashing."
+        echo "       A common cause is a factory image passed where a"
+        echo "       sysupgrade image is expected, or a truncated download."
+        return 1
+    fi
+    echo "    dry run OK"
+
+    echo "==> flashing (board reboots in ~1-2 min)"
+    echo "    answering 'n' to the partition-layout prompt: p1 64 -> 256 MiB"
+    echo "    moved p2's start sector, so sysupgrade asks and defaults to Abort."
+    # `printf 'n\n'` answers the "Continue?" question. If the layout is
+    # unchanged this extra line is simply ignored by sysupgrade.
+    printf 'n\n' | sysupgrade -v "$IMG" || {
+        rc=$?
+        echo "ERROR: sysupgrade returned $rc"
+        return $rc
+    }
+}
+
+# ---------------------------------------------------------------------------
+# channel A: network
+# ---------------------------------------------------------------------------
+
+ota_from_network() {
+    MODE="${1:-latest}"
+
+    echo "==> fetching release info"
+    REL_JSON=$(curl -sS -m 20 "${API}/${MODE}" 2>/dev/null || true)
+    TAG=$(printf '%s' "$REL_JSON" | grep -o '"tag_name": *"[^"]*"' 2>/dev/null | head -1 | cut -d'"' -f4 || true)
+    [ -n "$TAG" ] || { echo "ERROR: no release found"; echo "       (no network? use --from-usb)"; return 1; }
+
+    CURRENT=$(cat /etc/openwrt_build_id 2>/dev/null || grep DISTRIB_REVISION /etc/openwrt_release 2>/dev/null | cut -d"'" -f2 || true)
+    echo "    current: $CURRENT"
+    echo "    release: $TAG"
+
+    if [ "$CHECK_ONLY" = "1" ]; then
+        echo "==> check only, exit"
+        return 0
+    fi
+
+    echo "==> downloading $ASSET from release $TAG"
+    URL=$(printf '%s' "$REL_JSON" | grep -o "\"browser_download_url\": *\"[^\"]*${ASSET}\"" 2>/dev/null | head -1 | cut -d'"' -f4 || true)
+    [ -n "$URL" ] || { echo "ERROR: asset $ASSET not found in release $TAG"; return 1; }
+
+    curl -sSL --retry 3 -o /tmp/ota-firmware.img.gz "$URL"
+    ls -la /tmp/ota-firmware.img.gz
+
+    echo "==> verifying sha256"
+    WANT_SHA=$(curl -sSL --retry 3 "${URL%.img.gz}.img.gz.sha256" 2>/dev/null | awk '{print $1}' || true)
+    if [ -n "$WANT_SHA" ]; then
+        GOT_SHA=$(sha256sum /tmp/ota-firmware.img.gz 2>/dev/null | awk '{print $1}' || true)
+        [ "$GOT_SHA" = "$WANT_SHA" ] || { echo "ERROR: sha256 mismatch"; return 1; }
+        echo "    sha256 OK: $GOT_SHA"
+    else
+        echo "    (no .sha256 asset, skipping verify)"
+    fi
+    if ! gzip -t /tmp/ota-firmware.img.gz 2>/dev/null; then
+        echo "ERROR: downloaded gzip is corrupt"; return 1
+    fi
+
+    echo "==> starting sysupgrade"
+    echo "    WiFi STA will reconnect automatically; IP stays the same if config preserved."
+    printf 'n\n' | sysupgrade -v /tmp/ota-firmware.img.gz
+}
+
+# ---------------------------------------------------------------------------
+# dispatch
+# ---------------------------------------------------------------------------
+
+MODE_ARG="${1:-latest}"
 CHECK_ONLY=0
-[ "$MODE" = "--check" ] && { CHECK_ONLY=1; MODE="latest"; }
 
-echo "==> fetching latest release info"
-REL_JSON=$(curl -sS -m 20 "${API}/${MODE}")
-TAG=$(printf '%s' "$REL_JSON" | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4)
-[ -n "$TAG" ] || { echo "ERROR: no release found"; exit 1; }
-
-CURRENT=$(cat /etc/openwrt_build_id 2>/dev/null || grep DISTRIB_REVISION /etc/openwrt_release | cut -d"'" -f2)
-echo "    current: $CURRENT"
-echo "    release: $TAG"
-
-if [ "$CHECK_ONLY" = "1" ]; then
-    echo "==> check only, exit"
-    exit 0
-fi
-
-echo "==> downloading $ASSET from release $TAG"
-URL=$(printf '%s' "$REL_JSON" | grep -o "\"browser_download_url\": *\"[^\"]*${ASSET}\"" | head -1 | cut -d'"' -f4)
-[ -n "$URL" ] || { echo "ERROR: asset $ASSET not found in release $TAG"; exit 1; }
-
-curl -sSL --retry 3 -o /tmp/ota-firmware.img.gz "$URL"
-ls -la /tmp/ota-firmware.img.gz
-
-echo "==> verifying sha256"
-WANT_SHA=$(curl -sSL --retry 3 "${URL%.img.gz}.img.gz.sha256" 2>/dev/null | awk '{print $1}')
-if [ -n "$WANT_SHA" ]; then
-    GOT_SHA=$(sha256sum /tmp/ota-firmware.img.gz | awk '{print $1}')
-    [ "$GOT_SHA" = "$WANT_SHA" ] || { echo "ERROR: sha256 mismatch"; exit 1; }
-    echo "    sha256 OK: $GOT_SHA"
-else
-    echo "    (no .sha256 asset, skipping verify)"
-fi
-
-echo "==> starting sysupgrade (board will reboot in ~1-2 min)"
-echo "    WiFi STA will reconnect automatically; IP stays the same if config preserved."
-sysupgrade -v /tmp/ota-firmware.img.gz
+case "$MODE_ARG" in
+    --from-usb)
+        shift
+        ota_from_usb "${1:-}"
+        exit $?
+        ;;
+    --check)
+        CHECK_ONLY=1
+        ota_from_network latest
+        exit $?
+        ;;
+    --help|-h)
+        sed -n '2,40p' "$0" | sed 's/^# \{0,1\}/  /'
+        exit 0
+        ;;
+    *)
+        ota_from_network "$MODE_ARG"
+        exit $?
+        ;;
+esac
