@@ -26,6 +26,28 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 DIFFCONFIG = os.path.join(HERE, "build-repo-draft", "staging", "diffconfig")
 
+# Symbols that are EXPECTED to be ABSENT from the printed .config even though
+# they are genuinely active. Kconfig does not write a line for a symbol whose
+# prompt is invisible (no 'if' condition satisfied, no default): the value is
+# kept in memory and still obeyed by the makefiles, but it never reaches the
+# output file. Reporting these as ABSENT would make this tool cry wolf forever.
+#
+#   CCACHE -- config/Config-devel.in:81
+#       config CCACHE
+#           bool "Use ccache" if DEVEL
+#       With DEVEL=n the prompt is gone, so `make defconfig` prints nothing for
+#       it. But rules.mk:340 tests `ifneq ($(CONFIG_CCACHE),)` and the value
+#       DOES survive, which is why the build log shows
+#           C compiler...ccache aarch64-openwrt-linux-musl-gcc
+#       Evidence: run 35 (success, commit d870bb70) had CONFIG_CCACHE=y in
+#       config/diffconfig, its artifacts/config.full contained no CCACHE line
+#       at all, and its build.log still used ccache for every compilation.
+#
+# Add here ONLY with the same standard of proof: a Kconfig definition whose
+# prompt is conditional, plus a makefile consumer that explains why the value
+# matters, plus a log line proving it took effect.
+INVISIBLE_BUT_ACTIVE = {"CCACHE"}
+
 
 def parse_diffconfig(path):
     """Return [(symbol, expected)] where expected is 'y'/'n'/string/int."""
@@ -89,10 +111,15 @@ def main():
     print()
 
     bad = []
+    invisible = []
     for sym, exp in want:
         got = have.get(sym)
         full = "CONFIG_" + sym
         if got is None:
+            if sym in INVISIBLE_BUT_ACTIVE:
+                # expected: prompt invisible => never printed, but still active
+                invisible.append((sym, exp))
+                continue
             bad.append((sym, exp, "ABSENT", "symbol does not exist in the config at all"))
         elif got == exp:
             if verbose:
@@ -103,6 +130,13 @@ def main():
             bad.append((sym, exp, "WRONG", "is n, must be y"))
         else:
             bad.append((sym, exp, "WRONG", f"{got!r} != {exp!r}"))
+
+    if invisible:
+        print("### NOT PRINTED BUT ACTIVE (expected) ###")
+        for sym, exp in invisible:
+            print(f"  CONFIG_{sym} (expected {exp!r}) -- prompt is invisible so "
+                  f"Kconfig never prints it; makefiles still honour the value")
+        print()
 
     if bad:
         print("### FAILURES ###")
