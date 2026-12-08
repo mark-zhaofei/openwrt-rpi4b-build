@@ -1,0 +1,51 @@
+#!/bin/sh
+# Remove a bogus package feed that the build always emits.
+#
+# What happens: build.yml appends
+#     src-git kenzok8 https://github.com/kenzok8/openwrt-packages
+# to feeds.conf.default, which is correct -- it pulls source at build time.
+# But Package/Makefile also writes one `src/gz <feedname>` line per feed into
+# /etc/opkg/distfeeds.conf, pointing at
+#     .../releases/24.10.8/packages/aarch64_cortex-a72/kenzok8/Packages.gz
+# and that directory does not exist on downloads.openwrt.org (git feeds have
+# no prebuilt binary index there). Verified: HTTP 404, while base/luci/
+# packages/routing/telephony all return 200 with a valid signature.
+#
+# Effect of leaving it: every `opkg update` prints
+#     * opkg_download: Failed to download .../kenzok8/Packages.gz, wget returned 8.
+# and exits non-zero. Package counts are unaffected (still ~9.5k), so this is
+# noise rather than breakage -- but noise with a non-zero exit status gets
+# mistaken for a real problem, which is exactly what happened here.
+#
+# Why a uci-defaults script instead of shipping files/etc/opkg/distfeeds.conf:
+# that file is a build product whose contents change with the OpenWrt release
+# (the version string 24.10.8 is baked into every URL). Copying a snapshot
+# into files/ would silently pin the board to a stale feed after any version
+# bump. Commenting out one line at first boot keeps the rest authoritative.
+#
+# Idempotent: safe to re-run after sysupgrade -n.
+
+FEED=/etc/opkg/distfeeds.conf
+
+if [ -f "$FEED" ] && grep -q 'packages/.*/kenzok8$' "$FEED"; then
+	# Comment it out in place, marking why -- a bare "#" line invites someone
+	# to "helpfully" uncomment it later.
+	awk '
+		/packages\/.*\/kenzok8$/ {
+			print "# disabled by 21-fix-kenzok8-feed: this git feed has no ";
+			print "# prebuilt Packages.gz on downloads.openwrt.org (HTTP 404).";
+			print "# The source is still pulled at build time via feeds.conf.default.";
+			print "#" $0;
+			next
+		}
+		{ print }
+	' "$FEED" > "$FEED.tmp" && mv "$FEED.tmp" "$FEED"
+	logger -t uci-defaults "21-fix-kenzok8-feed: removed the 404 kenzok8 binary feed"
+	echo "21-fix-kenzok8-feed: kenzok8 src/gz line disabled (it 404s)" >&2
+elif [ -f "$FEED" ]; then
+	echo "21-fix-kenzok8-feed: no kenzok8 line found, nothing to do" >&2
+else
+	echo "21-fix-kenzok8-feed: $FEED missing" >&2
+fi
+
+exit 0

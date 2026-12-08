@@ -43,8 +43,12 @@
 #     the result. That is why the summary below is prefixed with a fixed
 #     marker -- machine parsing should match "VERIFY_RESULT" and ignore
 #     everything before it.
-#   * The board's DHCP address moves (seen: .35 -> .60). Never hard-code it;
-#     resolve by MAC prefix DE-A6-32, NOT DC-A6-32 (that one is eth0).
+#   * The board's DHCP address moves (seen: .35 -> .60 -> .135 -> .9). Never
+#     hard-code it; resolve by full MAC dc:a6:32:92:33:7e. Do NOT try to use
+#     a prefix: DC-A6-32 is shared by eth0 (dc:a6:32:92:33:7c) and the STA
+#     (dc:a6:32:92:33:7e), differing only in the last byte. An earlier version
+#     of this note claimed the STA prefix was "DE-A6-32" -- that was wrong and
+#     had been copied into six other files.
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH

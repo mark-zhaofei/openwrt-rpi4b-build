@@ -3,13 +3,20 @@
 # Resolve the board's current address, then run verify.sh on it.
 #
 # Why this wrapper exists: the board gets its address over WiFi DHCP, and it
-# has already moved twice (.35 -> .60 -> .135, the last one caused by a
-# sysupgrade that rewrote the partition table). A hard-coded IP in
+# has already moved three times (.35 -> .60 -> .135 -> .9). A hard-coded IP in
 # ~/.ssh/config turns "board is fine" into "I cannot reach the board". So
-# resolve by MAC prefix first, and only fall back to the configured alias.
+# resolve by MAC first, and only fall back to the configured alias.
 #
-# The WiFi (STA) MAC prefix is DE-A6-32. It is NOT DC-A6-32 -- that is eth0,
-# and searching for it after a WiFi-only boot finds nothing.
+# ⚠ MAC prefix: this file used to claim the STA prefix was DE-A6-32 and that
+# DC-A6-32 was eth0. That was WRONG, and the mistake was copied into six other
+# files. Measured on the board (2026-12-08):
+#     phy0-sta0 (WiFi STA) link/ether dc:a6:32:92:33:7e
+#     eth0                 link/ether dc:a6:32:92:33:7c
+#     br-lan               link/ether dc:a6:32:92:33:7c
+# Both use the SAME prefix DC-A6-32 and differ only in the last byte, so a
+# prefix match cannot tell them apart at all. The match below therefore uses
+# the FULL address. That also stays correct now that the build pins the STA
+# MAC via macaddr in /etc/uci-defaults/99-wifi-apsta.
 #
 # Usage (run on the PC, not on the board):
 #     sh scripts/verify-remote.sh                    # auto-discover
@@ -27,22 +34,19 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # repo root, for writing reports/ -- normalised so the path printed back to the
 # user does not contain "scripts/../reports".
 ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-# MAC is normalised to bare lowercase hex by arp_entries(), so the prefix
-# used for matching must be bare hex too. Writing "de-a6-32" here was a real
-# bug: it never matched, and the lookup silently fell through to the SSH
-# alias, which is exactly the fragile path this wrapper is meant to avoid.
-MAC_PREFIX="dea632"
+# Full MAC, bare lowercase hex (arp_entries() strips the separators). Using the
+# full address is deliberate: DC-A6-32 is shared by eth0 (.7c) and the STA
+# (.7e), so a prefix match is ambiguous.
+STA_MAC="dca63292337e"
 POOL="192.168.137"
 
-# arp_lookup IP -> prints "IP MAC" from the local ARP cache, or nothing.
+# arp_entries -> "IP MAC" lines from the local ARP cache, MAC as bare hex.
 # `arp -a` output is localised (Chinese Windows prints a header line), so
 # match on the address + MAC pattern rather than on column positions.
 #
-# Note the MAC is reduced to bare lowercase hex here. Any prefix comparison
-# against $MAC_PREFIX must therefore be ANCHORED ("^dea632"), not a plain
-# regex match: `$2 ~ "ffffff"` would match the broadcast entry
-# (192.168.137.255 / ffffffffffff) and could hand the caller the wrong host.
-# This was a real bug in the first version.
+# The broadcast entry (192.168.137.255 / ffffffffffff) must never win: with a
+# full-MAC comparison that is automatic, but the "[0-9a-fA-F:-]{11,17}" grab
+# still lets it through, hence the explicit full-address equality test.
 arp_entries() {
 	arp -a 2>/dev/null | tr -d '\r' \
 		| grep -oE "$POOL\.[0-9]+[[:space:]]+[0-9a-fA-F:-]{11,17}" \
@@ -58,11 +62,11 @@ if [ $# -ge 1 ] && [ -n "$1" ]; then
 	BOARD_IP="$1"
 	HOW="argument"
 else
-	# 1. ARP cache by STA MAC prefix (fastest, no traffic)
-	hit=$(arp_entries | awk -v p="$MAC_PREFIX" '$2 ~ "^" p {print $1; exit}')
+	# 1. ARP cache by full STA MAC (fastest, no traffic)
+	hit=$(arp_entries | awk -v m="$STA_MAC" '$2 == m {print $1; exit}')
 	if [ -n "$hit" ]; then
 		BOARD_IP="$hit"
-		HOW="arp ($MAC_PREFIX)"
+		HOW="arp ($STA_MAC)"
 	fi
 
 	# 2. configured alias, if it still answers
@@ -75,7 +79,7 @@ else
 	# 3. ping sweep to repopulate the ARP cache, then look again.
 	#    Deliberately does NOT try SSH on every host: 254 SSH handshakes
 	#    take minutes and trip fail2ban-style lockouts. A sweep only needs
-	#    the ARP entry, and the prefix match identifies the board.
+	#    the ARP entry, and the full-MAC match identifies the board.
 	if [ -z "$BOARD_IP" ]; then
 		i=1
 		while [ "$i" -le 254 ]; do
@@ -84,7 +88,7 @@ else
 		done
 		wait
 		sleep 1
-		hit=$(arp_entries | awk -v p="$MAC_PREFIX" '$2 ~ "^" p {print $1; exit}')
+		hit=$(arp_entries | awk -v m="$STA_MAC" '$2 == m {print $1; exit}')
 		[ -n "$hit" ] && { BOARD_IP="$hit"; HOW="ping sweep + arp"; }
 	fi
 fi

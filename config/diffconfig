@@ -6,7 +6,6 @@
 CONFIG_TARGET_bcm27xx=y
 CONFIG_TARGET_bcm27xx_bcm2711=y
 CONFIG_TARGET_DEVICE_bcm27xx_bcm2711_DEVICE_rpi-4=y
-CONFIG_TARGET_IMAGES_GZIP=y
 
 # ---- Root filesystem partition size ----------------------------------
 # Upstream default is 104 MiB (config/Config-images.in: `default 104`),
@@ -29,23 +28,53 @@ CONFIG_TARGET_IMAGES_GZIP=y
 #     make_ext4fs -L rootfs -l 109051904 -b 4096 ... root.ext4
 #                             ^^^^^^^^^^^ 109051904 = 104 MiB
 #
-# Sizing, using run 32's real numbers (uncompressed rootfs = 401.5 MiB):
+# Sizing history, using run 32's real numbers (uncompressed rootfs = 401.5 MiB):
 #     104 MiB -> 109051904 bytes -> -297.5 MiB headroom -> fails (run 32)
 #     256 MiB -> 268435456 bytes -> -145.5 MiB headroom -> STILL fails
-#     512 MiB -> 536870912 bytes -> +110.5 MiB headroom -> fits (~27% spare)
-# 256 looks like "more than double" but is still short; use 512.
+#     512 MiB -> 536870912 bytes -> +110.5 MiB headroom -> fits (run 33, shipped)
 #
-# Image size is not a concern: p2 = KERNEL_PARTSIZE(64) + ROOTFS_PARTSIZE(512)
-# = 576 MiB, against a 32 GB card.
+# ---- Why 8192 now, and why ext4 must be switched off with it ----------
+# 512 MiB leaves /overlay at 413.7 MiB (measured on the board, see
+# docs/PARTITION.md). That is enough for the current package set but NOT
+# enough to install a large set of extra packages on demand: a typical
+# third-party plugin collection is 1.5-3 GB. The card is 29.7 GiB and only
+# 576 MiB of it is partitioned, so raising this costs nothing on the card.
 #
-# Side effect worth knowing: p2 going 104 -> 512 also grows /overlay from
-# 80 MB to roughly 400 MB. /overlay is not a separate partition -- it is a
-# loop-mounted region *inside* p2, sharing that 104 MB with the squashfs, so
-# it grows by the difference, not to 512. See docs/PARTITION.md.
+# The trap: PARTSIZE also sizes the *ext4* image, and ext4 images are
+# written out in full. Measured from run 33's artifacts:
+#     squashfs-sysupgrade.img.gz  168.28 MiB unzipped  (squashfs + blank tail)
+#     ext4-sysupgrade.img.gz      584.00 MiB unzipped  (= 64 + 512 + slack)
+# The reason is in target/linux/bcm27xx/image/gen_rpi_sdcard_img.sh: it creates
+# the output with `ptgen` (header only) and then dd's each partition's *actual
+# content* at its offset. squashfs content is ~96 MiB regardless of PARTSIZE,
+# but root.ext4 is `make_ext4fs -l <PARTSIZE>`-sized, i.e. the whole partition.
+# At 8192 the ext4 image would be ~8.1 GB -- a pointless download, since this
+# board runs squashfs + overlay and has never used an ext4 rootfs.
 #
-# If a future build fails with "failed to allocate ... blocks, out of space?",
-# raise this value instead of removing packages.
-CONFIG_TARGET_ROOTFS_PARTSIZE=512
+# So: keep squashfs, drop ext4. CONFIG_TARGET_IMAGES_GZIP depends on
+# TARGET_ROOTFS_EXT4FS (config/Config-images.in:
+#   `depends on TARGET_ROOTFS_EXT4FS || TARGET_x86 || TARGET_armsr || ...`)
+# so dropping ext4 would silently disable gzip and ship an uncompressed image.
+# Hence TARGET_IMAGES_GZIP must be forced back on explicitly below.
+#
+# PARTITION SIZE CONSTRAINT (important): PARTSIZE must stay <= the card's
+# usable space after p1. Card = 31166976 KB = 30436 MiB.
+#   64 (p1) + 8192 (p2) = 8256 MiB -> leaves ~22 GiB unpartitioned. Fine.
+# Do NOT set this to a value close to 30436: sysupgrade rewrites the partition
+# table, and a p2 that overruns the card fails mid-write with no partition
+# table left (see the partx -d/-a window described in docs/PARTITION.md).
+#
+# Side effect worth knowing: /overlay is not a separate partition -- it is a
+# loop-mounted region *inside* p2 sharing space with the squashfs, so it
+# grows by the difference (p2 minus squashfs minus ext4 metadata).
+CONFIG_TARGET_ROOTFS_PARTSIZE=8192
+# Drop the ext4 rootfs images: they would be ~8.1 GB at this partition size,
+# and this board uses squashfs + overlay. See the block above for the evidence.
+# CONFIG_TARGET_ROOTFS_EXT4FS is not set
+# TARGET_IMAGES_GZIP lost its only satisfied dependency when ext4 was dropped
+# (the others are TARGET_x86/armsr/malta/loongarch64, none of which apply here),
+# so re-state it explicitly or the sysupgrade image ships uncompressed.
+CONFIG_TARGET_IMAGES_GZIP=y
 
 # ---- Build system ----------------------------------------------------
 CONFIG_CCACHE=y

@@ -26,6 +26,27 @@
 STA_SSID='mark-test'
 STA_KEY='87654321'
 
+# Pin the STA's MAC address so the upstream DHCP server hands out the same
+# IP every boot. Measured on this board, the address drifted four times:
+# .35 -> .60 -> .135 -> .9. Each move turned "the board is fine" into "I
+# cannot reach the board", and every sysupgrade (which rewrites the partition
+# table) triggered another move.
+#
+# macaddr is a per-interface option (it rides on the netdev), so setting it on
+# the wifista section only affects the STA BSS and leaves the AP side and the
+# eth0 MAC untouched.
+#
+# The value MUST be the WiFi STA's own MAC. Verified on the board with
+#     ip link show phy0-sta0   -> link/ether dc:a6:32:92:33:7e
+#     ip link show eth0        -> link/ether dc:a6:32:92:33:7c
+# Note both share the prefix DC-A6-32 and differ only in the last byte, so
+# there is no prefix trick that tells them apart -- use the full address.
+#
+# History: an earlier version of this repo claimed the STA was
+# de:a6:32:92:33:7f / prefix DE-A6-32. That was wrong and had spread to
+# seven files; see tools/fix_mac_prefix.py for the full correction.
+STA_MACADDR='dc:a6:32:92:33:7e'
+
 # Generate the radio section from detected hardware rather than hardcoding an
 # SDIO path that varies between kernel versions.
 if ! uci -q show wireless | grep -q '^wireless\.radio'; then
@@ -65,6 +86,7 @@ set wireless.wifista.mode='sta'
 set wireless.wifista.ssid='${STA_SSID}'
 set wireless.wifista.encryption='psk2'
 set wireless.wifista.key='${STA_KEY}'
+set wireless.wifista.macaddr='${STA_MACADDR}'
 set wireless.wifista.disabled='0'
 commit wireless
 EOF

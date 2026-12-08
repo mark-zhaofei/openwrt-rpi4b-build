@@ -86,8 +86,14 @@ scripts/verify.sh          # 在板子上跑：6 组 17 项，退出码 0/1/2/3
 scripts/verify-remote.sh   # 在电脑上跑：自动发现板子地址，再送 verify.sh 过去
 ```
 
-`verify-remote.sh` 会按 **STA MAC 前缀 `DE-A6-32`** 从 ARP 表找板子
-（不是 `DC-A6-32`，那是 eth0），因为板子地址走 DHCP 会漂移（实测 `.35` → `.60`）。
+`verify-remote.sh` 会按 **完整 STA MAC `dc:a6:32:92:33:7e`** 从 ARP 表找板子，
+因为板子地址走 DHCP 会漂移（实测 `.35` → `.60` → `.135` → `.9`）。
+
+> 不能按 MAC 前缀匹配：板上 `eth0` 是 `dc:a6:32:92:33:7c`，WiFi STA 是
+> `dc:a6:32:92:33:7e`，**前缀都是 `DC-A6-32`**，只差末字节。旧版本本文档
+> 曾写「STA 前缀是 `DE-A6-32`、`DC-A6-32` 是 eth0」，是错的，已纠正（详见
+> `tools/fix_mac_prefix.py` 文件头）。新固件会通过 `option macaddr` 固定
+> STA 的 MAC，此后地址不再漂移。
 
 退出码含义见 `docs/BRANCHING.md`：**1 = 远程通道坏了，绝对不能刷**；
 只有 0 或 3 才允许打 `fw-stable` 标签。
@@ -147,7 +153,8 @@ Windows 下可用 [Raspberry Pi Imager](https://www.raspberrypi.com/software/) �
 1. 板子插电开机，等约 1 分钟（首次启动要生成 SSH 主机密钥、拉起 WiFi）。
 2. 电脑 WiFi 搜索并连接 `OpenWRT-RPi4B`，密码见 `files/etc/config/wireless`（当前 `12345678`）。
    注意这是 **AP 模式**的入口；默认固件是 **STA 模式**，此时板子自己连上级热点拿 DHCP，
-   需要用 `scripts/verify-remote.sh` 或在路由器客户端列表里按 MAC 前缀 `DE-A6-32` 找它。
+   需要用 `scripts/verify-remote.sh` 或在路由器客户端列表里按完整 MAC
+   `dc:a6:32:92:33:7e` 找它（这版固件已用 `option macaddr` 固定该地址）。
 3. 直接 `ssh root@192.168.1.1`（root 密码为空，直接回车即可）或浏览器开：
    - `http://192.168.1.1`（LuCI）
    - `http://192.168.1.1:7681`（Web 终端，等效 adb shell）

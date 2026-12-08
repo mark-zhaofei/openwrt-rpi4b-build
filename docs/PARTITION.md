@@ -1,15 +1,95 @@
 # SD 卡分区布局与 PARTSIZE 的关系
 
-本文记录 2026-12-07 在真机上测出的分区布局，以及
-`CONFIG_TARGET_ROOTFS_PARTSIZE` 从 104 改到 512 之后会发生什么。
-写这份文档的原因：这两件事直接相关，但在上游文档里都不明显，很容易在
+本文记录 2026-12-07/08 在真机上测出的分区布局，以及
+`CONFIG_TARGET_ROOTFS_PARTSIZE` 从 104 → 512 → 8192 的三次调整各自会发生什么。
+写这份文档的原因：这几件事直接相关，但在上游文档里都不明显，很容易在
 「改了大小却不知道为什么 /overlay 还是小」之间反复。
 
-改完之后的实测结果在下一节，推算部分保留在后面作对照。
+推算部分保留在后面作对照。**当前基线是 `PARTSIZE=8192`（见下面第一节），
+512 那一版是它的前身，两节的实测方法完全相同。**
 
-## 改完之后的实测结果（run 33 产物，已刷板）
+## ⚠️ 当前基线：PARTSIZE=8192（第三次调整，尚未刷板验证）
 
-`PARTSIZE=512` 的效果在**两个层面**都拿到了证据，不需要靠推断。
+### 为什么还要再改一次：512 MiB 对「装插件」不够
+
+512 MiB 那一版实测 `/overlay` 413.7 M、可用 356.7 M。这个数字对正常运行
+固件绰绰有余（实际只用了 57 M），但要装第三方插件集合就不够。按官方
+`Packages` 索引统计（`tools/feed_size.py`，实测非估算）：
+
+| 范围 | 数量 | ipk 合计 |
+| --- | --- | --- |
+| 全部 7 个 feed 去重后 | 9511 个包 | **2525.1 MiB** |
+| 其中 `packages` feed | 4555 个包 | 2203.9 MiB |
+| 其中 `luci-app-*` | 101 个 | **0.66 MiB** |
+
+所以「全部装上」需要 2.5 GiB 量级，512 MiB 装不下 —— 但 **101 个 luci-app
+只要 0.66 MiB**，356.7 M 的可用空间本来就够。这两件事必须分清，否则会
+误判成「一个插件都装不了」。
+
+### 关键约束：PARTSIZE 也决定 ext4 镜像大小
+
+这是本次最容易踩的地方。`gen_rpi_sdcard_img.sh` 的写盘逻辑是：
+
+```sh
+set $(ptgen -o $OUTPUT ... -p ${BOOTFSSIZE}M -p ${ROOTFSSIZE}M ...)
+dd bs=512 if="$BOOTFS" of="$OUTPUT" seek="$BOOTOFFSET"  conv=notrunc
+dd bs=512 if="$ROOTFS" of="$OUTPUT" seek="$ROOTFSOFFSET" conv=notrunc
+```
+
+`ptgen` 只写盘头；两次 `dd` **只写各分区的实际内容**。因此：
+
+| 镜像类型 | 内容大小 | 与 PARTSIZE 的关系 |
+| --- | --- | --- |
+| `squashfs-sysupgrade` | 96.28 MiB | **无关**，永远这么小 |
+| `ext4-sysupgrade` | `make_ext4fs -l $PARTSIZE` | **整个分区填满** |
+
+run 33 产物实测印证了这一点（`zlib` 逐 member 解压，绕开 OpenWrt 尾部 metadata）：
+
+```
+squashfs-sysupgrade.img.gz   168.28 MiB（解压后）
+ext4-sysupgrade.img.gz       584.00 MiB（解压后）  = 64 + 512 + slack
+```
+
+⇒ 若只把 PARTSIZE 改成 8192 而不动别的，ext4 镜像会变成 **≈ 8.1 GB**，
+CI 的下载/上传都会很难看。所以 8192 必须和「关掉 ext4」绑在一起。
+
+而 `config/Config-images.in` 的依赖链是：
+
+```
+TARGET_ROOTFS_EXT4FS      default y if USES_EXT4
+TARGET_ROOTFS_PARTSIZE    depends on USES_ROOTFS_PART || TARGET_ROOTFS_EXT4FS
+TARGET_IMAGES_GZIP        depends on TARGET_ROOTFS_EXT4FS || TARGET_x86 || ... || TARGET_loongarch64
+```
+
+⇒ **关掉 EXT4FS 会连带让 `TARGET_IMAGES_GZIP` 失去唯一满足的依赖**，
+镜像就不再压缩。必须显式补 `CONFIG_TARGET_IMAGES_GZIP=y`。`config/diffconfig`
+里这两行是成对出现的，改一个必须改另一个。
+
+### 容量验算
+
+```
+卡：31166976 个 1KB 扇区 = 30436 MiB
+p1（kernel vfat）：64 MiB
+p2（rootfs）：8192 MiB
+合计已分区：8256 MiB，卡上仍余 ≈ 22 GiB 未分配
+```
+
+`squashfs` 与 overlay 共用 p2，所以预期 `/overlay` ≈ 8192 − 96.28 ≈
+**7.9 GiB**（扣 ext4 元数据后略少）。刷板后要验的硬指标：
+
+| 检查项 | 期望值 |
+| --- | --- |
+| `/sys/class/block/mmcblk0p2/size` | **≈ 16777216** 扇区（8192 MiB） |
+| `df -h /overlay` 总量 | **≈ 7.9 G** |
+| 镜像内 MBR p2 `count` | 与上面一致 |
+
+> ⚠️ **不要把 PARTSIZE 设到接近 30436**。`ptgen -p` 的值若超出剩余空间，
+> 镜像内的分区表会指向卡外，刷进去等于把卡写坏。
+
+## 上一版基线：PARTSIZE=512（run 33 产物，已刷板实测）
+
+512 那一版的效果在**两个层面**都拿到了证据，不需要靠推断。这一节保留，
+因为 8192 的验证要用完全相同的方法。
 
 ### 证据一：镜像文件内的分区表（刷机前就能验）
 
@@ -21,7 +101,8 @@ p2: type=0x83  start=147456  count=1048576 = 512.0 MiB   (rootfs)   ← 关键
 ```
 
 p2 从 104 MiB 的 212992 扇区变成 **1048576 扇区 = 536870912 字节 = 512 MiB**，
-与 `CONFIG_TARGET_ROOTFS_PARTSIZE=512` 精确相等。
+与 `CONFIG_TARGET_ROOTFS_PARTSIZE=512` 精确相等。（8192 版按同样算法应为
+16777216 扇区，届时用同样方法复核。）
 
 镜像文件本身只有 168.28 MiB，结构是：
 
@@ -94,11 +175,13 @@ p2 涨到 512 MiB 后，squashfs（96.28 MiB）和可写层共用这 512 MiB，
 > 这张卡是 32GB 的，但系统只占了前面 168 MB。后面 30 GB 从未被分配。
 > 所以 `/overlay` 只有 80 MB **不是卡小，是分区没长大**。
 
-## 把 PARTSIZE 改成 512 之后（以下是改之前的推算，已被上一节实测证实）
+## 把 PARTSIZE 改成 512 之后（以下是第一次改之前的推算，已被实测证实）
 
-这一节写改名之前的推理过程，留着是因为它解释了**为什么是 512 而不是 256**，
-以及失败点为什么由这个符号控制。结论部分已由上面的实测取代：
+这一节写第一次改名之前的推理过程，留着是因为它解释了**为什么当时选 512
+而不是 256**，以及失败点为什么由这个符号控制。结论部分已由上面的实测取代：
 overlay 实际 413.7 M，与这里推算的「约 400 MB 出头」一致。
+（**注意：512 已被 8192 取代，本节的数值对当前基线不再适用**，只作为
+「PARTSIZE 怎么起作用」的机制说明保留。）
 
 `config/Config-images.in` 里 `TARGET_ROOTFS_PARTSIZE` 的默认值就是 104
 （单位 MiB），此前 `.config` 里从未写过这个符号，因此一直吃默认值。run 32
@@ -220,8 +303,9 @@ sh scripts/verify-remote.sh
 ssh root@$B 'cat /sys/class/block/mmcblk0p2/size; df -h /overlay | tail -1'
 ```
 
-**第 6 步的 p2 扇区数应从 212992（104 MiB）变成 1048576（512 MiB）**，
-这是「PARTSIZE 确实生效了」最硬的证据，比看 `df` 更可靠。
+**第 6 步的 p2 扇区数应变成期望值**（104→512 那次是 `212992 → 1048576`；
+512→8192 这次应是 `1048576 → 16777216`），这是「PARTSIZE 确实生效了」
+最硬的证据，比看 `df` 更可靠。
 
 ### 实测踩到的两个时间坑
 
@@ -233,11 +317,14 @@ ssh root@$B 'cat /sys/class/block/mmcblk0p2/size; df -h /overlay | tail -1'
 
 ## 别踩的坑
 
-1. **不要用 `sysupgrade -p`**：它跳过分区表恢复，p2 会保持 104 MB，
-   `/overlay` 依旧是 80 MB —— 等于白改 PARTSIZE。
+1. **不要用 `sysupgrade -p`**：它跳过分区表恢复，p2 会保持旧尺寸，
+   `/overlay` 不会长大 —— 等于白改 PARTSIZE。
 2. **不要用 `ext4-sysupgrade`**：这个目标和本文的 squashfs+overlay 布局不兼容。
-3. **卡上剩 30 GB 闲置**：目前没有自动扩容。p2 已到 512 MiB，若要更大再单独
-   做 growsd 方案；不要在改 PARTSIZE 的同一次里叠加，出问题无法区分。
+   而且 PARTSIZE 越大，ext4 镜像就越大（8192 时约 8.1 GB），这是 8192 必须
+   搭配 `# CONFIG_TARGET_ROOTFS_EXT4FS is not set` 的原因。
+3. **8192 之后卡上仍剩约 22 GiB 闲置**：p2 已到 8 GiB，覆盖了「装插件」的需求。
+   若要吃掉剩下的空间再单独做 growsd 方案；不要在改 PARTSIZE 的同一次里叠加，
+   出问题无法区分。
 4. **升级前先跑一遍 `verify.sh` 存档**：升级后配置虽会恢复，但若新固件把
    WiFi 弄坏，手上那份 PASS 报告就是「回到旧固件应该长什么样」的参照。
    用 `KEEP_REPORT=1 sh scripts/verify-remote.sh`，报告会存到 `reports/`。

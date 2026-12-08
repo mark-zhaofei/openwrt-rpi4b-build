@@ -158,6 +158,31 @@ jobs:
           # 因此 per-CPU 视图改由 procps-ng-top 提供（已在真机验证）。
           grep -q '^CONFIG_LUCI_LANG_zh_Hans=y$' .config || { echo "::error::CONFIG_LUCI_LANG_zh_Hans not set - LuCI Chinese pack will be dropped"; MISSING=$((MISSING+1)); }
 
+          # ---- 分区 / 镜像守卫 -------------------------------------------
+          # PARTSIZE 与 EXT4FS 是一对必须同时成立的符号，`make defconfig` 会按
+          # Config-images.in 的 default/depends 重新推导它们，所以不能只看
+          # diffconfig 写了什么，要看 defconfig 之后的 .config 实际值。
+          #
+          # 为什么卡这一关：PARTITION 大小也决定 ext4 镜像大小
+          #   squashfs-sysupgrade  96.28 MiB，与 PARTSIZE 无关
+          #   ext4-sysupgrade      = make_ext4fs -l $PARTSIZE，整个分区填满
+          #   run 33 实测：ext4-sysupgrade 584.00 MiB @ PARTSIZE=512
+          # ⇒ 在 PARTSIZE=8192 下若 ext4 被重新打开，镜像会变成 ≈8.1 GB。
+          #
+          # 另一个反方向的坑：TARGET_IMAGES_GZIP 的唯一满足依赖是
+          # TARGET_ROOTFS_EXT4FS（其余是 x86/armsr/malta/loongarch64）。关掉
+          # ext4 后 gzip 会静默失效，产物变成未压缩的裸 .img，体积翻倍且
+          # 与文档里的所有尺寸记录不符 —— 所以必须显式断言它为 y。
+          echo "### partition / image guard ###"
+          for pair in "CONFIG_TARGET_ROOTFS_PARTSIZE=8192" \
+                      "CONFIG_TARGET_IMAGES_GZIP=y"; do
+            grep -q "^${pair}$" .config \
+              || { echo "::error::${pair} missing - image layout would drift (see docs/PARTITION.md)"; MISSING=$((MISSING+1)); }
+          done
+          grep -q '^# CONFIG_TARGET_ROOTFS_EXT4FS is not set$' .config \
+            || { echo "::error::CONFIG_TARGET_ROOTFS_EXT4FS is enabled - ext4 image would be ~8.1 GB at PARTSIZE=8192"; MISSING=$((MISSING+1)); }
+          echo "p2 will be $(grep '^CONFIG_TARGET_ROOTFS_PARTSIZE=' .config | cut -d= -f2) MiB"
+
           # ---- WiFi STA 链路守卫 ----------------------------------------
           # 板子唯一的远程通道就是 WiFi STA，任何会裁掉 DHCP 客户端或无线
           # 栈的改动都必须在这里拦下，而不是等刷完机连不上才发现。

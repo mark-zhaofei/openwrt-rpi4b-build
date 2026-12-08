@@ -21,17 +21,19 @@
   Serial : GPIO14/15 (ttyS0) 115200 8N1  [rescue]
 
   Find board IP on the upstream WiFi:
-    The board's WiFi (STA) MAC prefix is DE-A6-32, NOT DC-A6-32.
-    DC-A6-32 is eth0 -- searching for it after a WiFi-only boot finds
-    nothing and costs real debugging time.
-    Windows: arp -a | findstr DE-A6-32
-    Linux  : arp -a | grep -i DE-A6-32
+    The board's WiFi (STA) MAC is dc:a6:32:92:33:7e (link/ether on phy0-sta0).
+    Its prefix DC-A6-32 is SHARED with eth0 (dc:a6:32:92:33:7c) -- the two
+    differ only in the last byte, so a prefix match can return either one.
+    Match the full address, not the prefix.
+    Windows: arp -a | findstr dc-a6-32-92-33-7e
+    Linux  : arp -a | grep -i dc-a6-32-92-33-7e
     Router : look for hostname "OpenWrt" in the client list
     Rescue : serial console GPIO14/15 (ttyS0) 115200 8N1
 
-    If the address keeps changing, pin it -- add to the wireless.wifista
-    section of /etc/config/wireless:
-        option macaddr 'de:a6:32:92:33:7f'
+    This build pins the STA MAC, so the address is stable across boots:
+        option macaddr 'dc:a6:32:92:33:7e'
+    (set in /etc/uci-defaults/99-wifi-apsta). eth0 has no cable attached
+    in a WiFi-only setup, so its MAC will not appear in the ARP table.
 
   ROOT PASSWORD IS EMPTY BY DESIGN (debug build) -- run `passwd` if you need
   one. Do not expose this board to an untrusted network while it is empty.
