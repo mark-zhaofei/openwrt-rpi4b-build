@@ -307,7 +307,7 @@ fi
 地址**每次都可能变**，下面写成 `$B`，不要硬编码：
 
 ```sh
-B=$(sh scripts/verify-remote.sh | sed -n 's/^board: (\S+).*/\1/p')
+B=$(sh scripts/verify-remote.sh | awk '/^board: /{print $2; exit}')
 # 脚本第一行就打印 "board: <ip>   (resolved via ...)"
 
 # 1. 备份配置并拉回电脑（8304 字节 / 43 项实测）
