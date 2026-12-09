@@ -45,8 +45,18 @@ STA_IF=""
 # where an extra address is most likely to collide.  On anything that is not
 # a /24 we leave the interface alone and fall back to DHCP + find-board.sh.
 #
+# CANDIDATES, not a single value.  If .37 is already taken by another device
+# (a phone that grabbed it, a printer, a static NAS...) the board would fall
+# back to its plain DHCP address and you would be hunting again -- the exact
+# problem this whole mechanism exists to remove.  So the pin walks a short,
+# fixed, documented sequence and takes the first free entry.  find-board.sh
+# probes the same sequence in the same order, so "the board is at <net>.37"
+# stays true; when it is not, the answer is <net>.38 or <net>.39, not "some
+# random DHCP address somewhere".
+#
 # Set PIN_LAST="" to disable this entirely.
 PIN_LAST="${PIN_LAST:-37}"
+PIN_FALLBACK="${PIN_FALLBACK:-2}"	# extra candidates after .37 (.38, .39)
 
 log() { logger -t wifi-sta-failover "$*"; }
 
@@ -95,7 +105,7 @@ pin_addr_free() {
 }
 
 ensure_stable_alias() {
-	local iface="$1" cur cidr ip4 mask pfx alias
+	local iface="$1" cur cidr ip4 mask pfx k cand chosen
 
 	[ -n "$PIN_LAST" ] || return 0
 
@@ -110,37 +120,56 @@ ensure_stable_alias() {
 	# Only /24 can be rewritten by simply replacing the last octet.
 	[ "$mask" = "24" ] || return 0
 
-	# Derive "<first three octets>.<PIN_LAST>".
+	# Network prefix, e.g. "192.168.137"
 	pfx=${ip4%.*}
-	alias="$pfx.$PIN_LAST"
 
 	# Drop any alias left over from a DIFFERENT subnet.  Without this, moving
 	# from the ICS hotspot (192.168.137.x) to a corporate AP (10.20.x.x) would
 	# leave 192.168.137.37 attached to an interface that is no longer on that
 	# network -- a phantom route that silently blackholes traffic.
-	# Any global address on this interface whose last octet is PIN_LAST but
-	# whose network differs from the current lease prefix is stale.
+	#
+	# A stale entry is: a global address on this interface that we did NOT
+	# get from DHCP (i.e. not the first entry), whose network differs from the
+	# current lease prefix.  Match on the whole prefix, not on last-octet
+	# membership: after a fallback to .38 the old .37 is just as stale as any
+	# other number, and testing only "== PIN_LAST" would leave it behind.
 	for stale in $(ip -4 addr show dev "$iface" scope global 2>/dev/null \
-			| awk '/inet /{print $2}'); do
-		sp=${stale%/*}
-		case "$sp" in
-		"$alias"|"$ip4") continue ;;	# keep the leaf, keep the target
-		*)
-			[ "${sp##*.}" = "$PIN_LAST" ] || continue
-			[ "${sp%.*}" = "$pfx" ] && continue
-			ip addr del "$stale" dev "$iface" 2>/dev/null && \
-				log "removed stale pin $stale from $iface (now on ${pfx}.x)"
-			;;
-		esac
+			| awk '/inet /{print $2}' | tail -n +2); do
+		[ "${stale%.*}" = "$pfx" ] && continue
+		ip addr del "$stale" dev "$iface" 2>/dev/null && \
+			log "removed stale pin $stale from $iface (now on ${pfx}.x)"
 	done
 
-	# Nothing to do if the lease already *is* that address.
-	[ "$alias" = "$ip4" ] && return 0
+	# Already applied?  NOT a plain "any alias on this prefix" check: that
+	# would latch a fallback address forever.  A board that once fell back to
+	# .38 because a phone held .37 would keep .38 even after the phone left,
+	# and you would be left remembering "it is .37, or maybe .38".
+	#
+	# So: an existing pin only counts if the PREFERRED address is genuinely
+	# unavailable (someone actually answers for it).  If the preferred one is
+	# free again, drop the fallback pin and take it back.
+	preferred="$pfx.$PIN_LAST"
+	cur=$(ip -4 addr show dev "$iface" scope global 2>/dev/null \
+		| awk '/inet /{print $2}' | tail -n +2)
+	for cand in $cur; do
+		[ "${cand%.*}" = "$pfx" ] || continue
+		if [ "${cand%/*}" = "$preferred" ] || [ "${cand%/*}" = "$ip4" ]; then
+			log "pin already in place: $cand"
+			return 0
+		fi
+		# A non-preferred pin is only valid while the preferred is taken.
+		if pin_addr_free "$iface" "$preferred"; then
+			ip addr del "$cand" dev "$iface" 2>/dev/null && \
+				log "preferred pin $preferred is free again, reclaiming it (was $cand)"
+			cur=""
+		else
+			log "pin already in place: $cand (preferred $preferred still taken)"
+			return 0
+		fi
+	done
 
-	# Already applied? (idempotent: the daemon loops every 30s)
-	ip -4 addr show dev "$iface" 2>/dev/null \
-		| grep -q "inet ${alias}/24" && return 0
-
+	# Walk the candidate sequence and take the first one nobody answers on.
+	#
 	# Safety: never squat on an address another host already answers on.
 	#
 	# ARP probe, NOT ping.  This matters and was learned the hard way:
@@ -155,13 +184,32 @@ ensure_stable_alias() {
 	#
 	# `ip neigh` + an explicit ARP probe gives a positive "someone is there"
 	# signal from the link layer instead of a negative from the IP layer.
-	if ! pin_addr_free "$iface" "$alias"; then
-		log "pin address $alias is taken by another host, skipped (lease: $ip4)"
-		return 0
-	fi
+	chosen=""
+	k=0
+	while [ "$k" -le "${PIN_FALLBACK:-2}" ]; do
+		cand="$pfx.$((PIN_LAST + k))"
+		# The lease itself already holds the target address: that is the ideal
+		# case, nothing to add.  Return directly rather than marking `chosen`
+		# and falling through to `ip addr add` (which would only fail with
+		# "RTNETLINK answers: File exists" and log a bogus success line).
+		[ "$cand" = "$ip4" ] && return 0
+		if pin_addr_free "$iface" "$cand"; then
+			chosen="$cand"
+			[ "$k" -gt 0 ] && \
+				log "pin .$PIN_LAST was taken, falling back to $chosen (lease: $ip4)"
+			break
+		fi
+		log "pin candidate $cand is taken by another host, trying next"
+		k=$((k + 1))
+	done
 
-	ip addr add "$alias/24" dev "$iface" 2>/dev/null && \
-		log "added predictable address $alias/24 on $iface (lease: $cidr)"
+	[ -n "$chosen" ] || {
+		log "no free pin address in ${pfx}.$PIN_LAST..$((PIN_LAST + ${PIN_FALLBACK:-2})), staying on DHCP $ip4"
+		return 0
+	}
+
+	ip addr add "$chosen/24" dev "$iface" 2>/dev/null && \
+		log "added predictable address $chosen/24 on $iface (lease: $cidr)"
 }
 
 # brcmfmac re-enables power save after some reassociations, which shows up
