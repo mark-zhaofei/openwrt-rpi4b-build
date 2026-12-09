@@ -396,7 +396,22 @@ ip -br a 2>/dev/null | sed 's/^/    /'
 if ip route 2>/dev/null | grep -q 'default'; then
   GW=$(ip route | awk '/default/{print $3; exit}')
   ok "默认网关: $GW"
-  timeout 5 ping -c 1 -W 3 "$GW" >/dev/null 2>&1 && ok "网关可达" || bad "网关不可达"
+  # 不能用 ping 网关判连通性。这块板子接的是 192.168.137.0/24，那是 Windows
+  # 「Internet 连接共享(ICS)」的网段，ICS 网关**不响应 ICMP**，但转发完全正常。
+  # 实测（2026-12-09，板子 192.168.137.47）：
+  #   ping 192.168.137.1  -> 2/2 丢包
+  #   ping 223.5.5.5      -> 25ms 通
+  #   wget http://www.baidu.com -> OK
+  # 也就是说，按 ICMP 判会在一张完好无损的网络上报 FAIL —— 假报警比没检查更坏，
+  # 它会让人去修一个不存在的问题。判据改成「真的能出网」。
+  if timeout 5 ping -c 1 -W 3 "$GW" >/dev/null 2>&1; then
+    ok "网关可达（ICMP 应答）"
+  elif timeout 8 ping -c 1 -W 4 223.5.5.5 >/dev/null 2>&1 \
+    || timeout 8 ping -c 1 -W 4 114.114.114.114 >/dev/null 2>&1; then
+    ok "网关不回 ICMP（ICS 网段正常现象），但已能出网 —— 路由与 NAT 都在工作"
+  else
+    bad "既 ping 不通网关、也出不了网 —— 上游链路确实断了"
+  fi
 else
   bad "没有默认路由 —— 上不了网"
 fi
