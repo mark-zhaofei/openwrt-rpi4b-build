@@ -170,10 +170,20 @@ else
   fi
 fi
 
-if command -v mkfs.vfat >/dev/null 2>&1; then
-  ok "dosfstools 可用: $(command -v mkfs.vfat)"
+# dosfstools 在这个固件里装的是 mkfs.fat，**没有 mkfs.vfat 软链接**
+# —— 这一点是从 run 45 的镜像目录表实证的：squashfs 里 dosfstools 只贡献了
+# mkfs.fat / fsck.fat / fatlabel 三个文件，没有 mkfs.vfat。
+# 所以判据必须先试 mkfs.fat，否则会在完全正确的镜像上误报「dosfstools 没编进去」。
+# （跟前面两处「方向反了」的 guard 是同一类错误：断言了一个正确镜像里
+#   根本不存在的名字。）
+MKFS_FAT=""
+for c in mkfs.fat mkfs.vfat; do
+  if command -v "$c" >/dev/null 2>&1; then MKFS_FAT=$(command -v "$c"); break; fi
+done
+if [ -n "$MKFS_FAT" ]; then
+  ok "dosfstools 可用: $MKFS_FAT"
 else
-  bad "缺少 mkfs.vfat —— dosfstools 没编进去"
+  bad "缺 mkfs.fat / mkfs.vfat —— dosfstools 没编进去"
 fi
 
 # 救援链的**两个脚本**必须都在，而且必须可执行。
