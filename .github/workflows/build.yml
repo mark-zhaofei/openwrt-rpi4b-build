@@ -167,11 +167,44 @@ jobs:
           echo "--- $PDIR ---"
           ls -la "$PDIR"
 
-          # The id must be absent BEFORE the patch (proves the table really
-          # lacks it and the patch is doing work), and the patch file itself
-          # must contain exactly the line we expect.
           grep -q 'USB_DEVICE(0x0e8d, 0x760c)' "$SRC" \
             || { echo "::error::patch does not add 0x0e8d,0x760c"; exit 1; }
+
+          # ---- verify OpenWrt will actually PICK THIS UP, before spending 50min
+          # How the patch reaches the tree (include/quilt.mk, PatchDir/Default):
+          #   PATCH_DIR defaults to $(CURDIR)/patches, i.e. package/kernel/mac80211/patches
+          #   mac80211/Makefile:353 calls PatchDir(..., $(PATCH_DIR)/mt7601u, mt7601u/)
+          #   PatchDir/Default: if the dir has files and NO series file, it hands
+          #   the WHOLE directory to $(KPATCH); with a series it applies only what
+          #   series lists. We ship no series, so every *.patch in this dir applies.
+          #
+          # Three things are therefore asserted here:
+          #   1. the dir is non-empty (PatchDir skips an empty dir silently)
+          #   2. there is NO leftover series file, which would bypass our patch
+          #   3. mac80211's Makefile still contains the mt7601u PatchDir call --
+          #      if upstream ever drops it, our patch becomes a no-op and nothing
+          #      else would notice
+          # NOTE: upstream v24.10.8 ALREADY ships 001-wifi-mt7601u-update-firmware-path.patch
+          # in this very directory (verified: raw.githubusercontent.com, 2000 bytes).
+          # So after we cp ours in, the count is 2 -- asserting "exactly 1" would
+          # fail every normal build. (Caught by re-reading the real run log: it
+          # printed "total 16" with both 001 and 002 present.)
+          # What actually matters is (a) our patch is there and (b) no series
+          # file exists, because PatchDir applies only the patches a series
+          # names. So assert those two things, not a magic count.
+          n=$(ls -1 "$PDIR"/*.patch 2>/dev/null | wc -l)
+          [ "$n" -ge 1 ] \
+            || { echo "::error::$PDIR has no *.patch at all - PatchDir skips an empty dir silently, so the patch would never be applied"; exit 1; }
+          [ -f "$PDIR/002-wifi-mt7601u-add-usb-id-0e8d-760c.patch" ] \
+            || { echo "::error::our 002 patch is missing from $PDIR - the usb id would never be added"; exit 1; }
+          echo "patch dir has $n file(s), including our 002"
+          if [ -f "$PDIR/series" ]; then
+            echo "::error::$PDIR/series exists - with a series present only the patches it names are applied, so our patch could be silently skipped (remove the series)"
+            exit 1
+          fi
+          grep -q 'PATCH_DIR)/mt7601u,mt7601u/' package/kernel/mac80211/Makefile \
+            || { echo "::error::mac80211/Makefile no longer has the mt7601u PatchDir call - the patch would never be applied"; exit 1; }
+          echo "OK: patch is in place and mac80211 will apply it (hook: $(grep -n 'PATCH_DIR)/mt7601u,mt7601u/' package/kernel/mac80211/Makefile))"
 
       - name: Generate .config
         working-directory: openwrt
@@ -211,18 +244,28 @@ jobs:
           # 这些符号，所以不能只看 diffconfig 写了什么，要看 defconfig 之后的
           # .config 实际值。断言的是「结果」，不是「我写了什么」。
           #
-          # 为什么必须卡这一关：PARTSIZE 同样决定 ext4 镜像的大小
-          #   squashfs-sysupgrade  96.28 MiB，与 PARTSIZE 无关
+          # 为什么必须卡这一关：PARTSIZE 只影响 ext4 镜像，不影响 squashfs
+          #   squashfs-sysupgrade  = boot_offset + 实际 squashfs 字节（约 96.5 MiB）
           #   ext4-sysupgrade      = make_ext4fs -l $PARTSIZE，整个分区填满
           #   run 33 实测：ext4-sysupgrade 584.00 MiB @ PARTSIZE=512
-          # ⇒ PARTSIZE=8192 下若 ext4 仍然开启，镜像会是 ≈8.1 GB，
-          #   runner 磁盘和上传时间都撑不住。
+          #   ⇒ PARTSIZE=28672 下若 ext4 仍然开启，镜像会是 ≈28 GiB，
+          #     runner 磁盘和上传时间都撑不住。
+          #
+          # 【实测纠正 2026-12-09】squashfs 那一行早先被写成「96.28 MiB，
+          # 与 PARTSIZE 无关」并解释成「分区填满后 gzip 会压掉」——两半都不准。
+          # 依据是 gen_rpi_sdcard_img.sh：
+          #   ptgen -o $OUTPUT ... -p ${BOOTFSSIZE}M -p ${ROOTFSSIZE}M   # 只写 MBR 分区表
+          #   dd bs=512 if="$ROOTFS" of="$OUTPUT" seek="$ROOTFSOFFSET" conv=notrunc
+          # conv=notrunc + dd 只写到输入文件末尾 ⇒ 镜像里**没有**填充到分区大小的尾部。
+          # 板上读证：/rom = 96.5M；p2 声明 512 MiB 但 loop0(overlay) 只有 415 MiB
+          # = 512 - 96.5，说明 fstools 把「squashfs 之后的剩余空间」做成 rootfs_data。
+          # 所以把 PARTSIZE 调大对 squashfs 镜像是零成本：镜像不变大，overlay 变大。
           #
           # 关于 bcm27xx 的 FEATURES：它含 `ext4 rootfs-part`，因此
           # Config-images.in:92 的 `default y if USES_EXT4` 会默认打开 EXT4FS。
           # 但 default 只是默认值 —— diffconfig 里的
           # "# CONFIG_TARGET_ROOTFS_EXT4FS is not set" 能覆盖它，run 36 的日志
-          # 证实了这一点（guard 没有报 EXT4FS，同时 p2 已是 8192 MiB）。
+          # 证实了这一点（guard 没有报 EXT4FS，同时 p2 已是当时的 PARTSIZE）。
           # 所以这条断言防的是「将来有人删掉 diffconfig 那一行」，不是防默认值。
           #
           # ⚠ 不要断言 TARGET_IMAGES_GZIP=y（我第一次就是这么写的，run 36 因此
@@ -243,10 +286,10 @@ jobs:
           #
           # 结论：这条只在「ext4 开着」的前提下才有意义，作为警告输出即可。
           echo "### partition / image guard ###"
-          grep -q '^CONFIG_TARGET_ROOTFS_PARTSIZE=8192$' .config \
-            || { echo "::error::CONFIG_TARGET_ROOTFS_PARTSIZE is not 8192 - partition layout would drift (see docs/PARTITION.md)"; MISSING=$((MISSING+1)); }
+          grep -q '^CONFIG_TARGET_ROOTFS_PARTSIZE=28672$' .config \
+            || { echo "::error::CONFIG_TARGET_ROOTFS_PARTSIZE is not 28672 - partition layout would drift (see docs/PARTITION.md)"; MISSING=$((MISSING+1)); }
           if grep -q '^CONFIG_TARGET_ROOTFS_EXT4FS=y$' .config; then
-            echo "::error::CONFIG_TARGET_ROOTFS_EXT4FS is y - root.ext4 would be ~8.1 GB at PARTSIZE=8192 (make_ext4fs -l). Keep the '# ... is not set' line in config/diffconfig."
+            echo "::error::CONFIG_TARGET_ROOTFS_EXT4FS is y - root.ext4 would be ~28 GiB at PARTSIZE=28672 (make_ext4fs -l fills the whole partition). Keep the '# ... is not set' line in config/diffconfig."
             MISSING=$((MISSING+1))
           else
             # ext4 关掉时 IMAGES_GZIP 必然不可见，这是预期状态，不是故障。
@@ -303,7 +346,274 @@ jobs:
                      files/etc/init.d/wifi-sta-failover; do
             [ -f "../build-repo/$f" ] || { echo "::error::$f missing - WiFi STA failover will not work"; MISSING=$((MISSING+1)); }
           done
+          # ota-upgrade 必须支持 --from-usb。这条 guard 存在的原因很具体：
+          # 这个脚本原来只有网络通道（从 GitHub Release 下载），而「需要用
+          # U 盘救砖」的场景恰恰就是网络不通的场景 —— 没有 --from-usb 分支，
+          # 救援盘这条路从固件侧就是断的。
+          #
+          # 另一半 guard 曾经方向写反了，已改正。它原本要求脚本里有
+          # `printf 'n' | sysupgrade`，理由是「p1 从 64 改成 256 MiB 后 p2 起始扇区
+          # 后移，sysupgrade 会问 "Partition layout has changed" 且默认 Abort」。
+          # 两半都错，按上游源码实证：
+          #   target/linux/bcm27xx/base-files/lib/upgrade/platform.sh:
+          #       ask_bool 0 "Abort" && exit 1
+          #   package/base-files/files/lib/upgrade/common.sh:
+          #       ask_bool() { ... [ "$INTERACTIVE" -eq 1 ] && { ...read... } ... }
+          # 问的对象是 "Abort"，默认 0 即 N 即不中止；而 sysupgrade 默认
+          # export INTERACTIVE=0（只有 -i 打开），所以 ask_bool 根本不读 stdin。
+          # 喂 'n' 既多余、又语义相反：若真被读到，"n" 对 Abort 提问等于
+          # 「是，请中止」，platform.sh 随即 exit 1 —— 升级中止，但看起来成功。
+          # 若将来上游翻转默认值，正确修法是 -i 加显式应答，绝不是裸 'n'。
+          OTA="../build-repo/files/usr/sbin/ota-upgrade"
+          if [ ! -f "$OTA" ]; then
+            echo "::error::files/usr/sbin/ota-upgrade missing - no offline upgrade path"
+            MISSING=$((MISSING+1))
+          else
+            OTA_BAD=0
+            # 必须查**行首的分发标签**（'^    --from-usb)$'），不能查裸
+            # '--from-usb)'：后者会被第 211 行注释末尾的 "use --from-usb)"
+            # 满足（实测就是这样假通过的）。只有 case 里那一行真正承担
+            # 功能，注释和提示文字都不算。
+            grep -qE '^    --from-usb\)$' "$OTA" \
+              || { echo "::error::ota-upgrade lost its --from-usb dispatch branch - a board without network cannot be rescued from a stick"; OTA_BAD=$((OTA_BAD+1)); }
+            # sysupgrade 调用点数。通道 A（网络）与通道 B（U 盘）各一个，必须是 2。
+            # 早先这里查的是「有没有喂 'n'」——方向完全反了，理由见上面那段
+            # Abort 说明。现在断言管道数必须为 0：重新加回去就是回归。
+            # 用 grep -cE 锚定行首，避免注释里的同名文本假命中。
+            N_CALL=$(grep -cE '^[[:space:]]*sysupgrade -v' "$OTA" || true)
+            if [ "${N_CALL:-0}" -ne 2 ]; then
+              echo "::error::ota-upgrade has ${N_CALL:-0} 'sysupgrade -v' call site(s), expected 2 (usb + network)"
+              OTA_BAD=$((OTA_BAD+1))
+            fi
+            N_PIPE=$(grep -c "printf 'n" "$OTA" || true)
+            if [ "${N_PIPE:-0}" -ne 0 ]; then
+              echo "::error::ota-upgrade pipes an answer into sysupgrade ${N_PIPE} time(s) - removed on purpose, see the Abort note in its header"
+              OTA_BAD=$((OTA_BAD+1))
+            fi
+            sh -n "$OTA" \
+              || { echo "::error::ota-upgrade has a shell syntax error - it would fail at runtime on the board"; OTA_BAD=$((OTA_BAD+1)); }
+            # 成功信息只在三条全过时才打印，否则日志里会出现
+            # "present ... clean" 紧跟一串 ::error::，读日志的人会被误导。
+            if [ "$OTA_BAD" -eq 0 ]; then
+              echo "ota-upgrade: --from-usb present, 2 sysupgrade call sites, no piped answer, sh -n clean"
+            else
+              echo "ota-upgrade: $OTA_BAD check(s) FAILED (see ::error:: above)"
+              MISSING=$((MISSING+OTA_BAD))
+            fi
+          fi
+          # usb-rescue-guide 是救援链的**板子侧**入口：ota-upgrade 负责
+          # "把镜像刷进去"，它负责"盘怎么找、怎么挂、镜像在哪、下一步敲
+          # 什么"。这两个文件缺任何一个，救援链就断一半。guard 校验三件事：
+          # 文件在、三个子命令都在、sh -n 干净。
+          GUIDE="../build-repo/files/usr/sbin/usb-rescue-guide"
+          if [ ! -f "$GUIDE" ]; then
+            echo "::error::files/usr/sbin/usb-rescue-guide missing - a stranded board has no guided way to find/mount the stick"
+            MISSING=$((MISSING+1))
+          else
+            GUIDE_BAD=0
+            # 匹配 case 分发标签本身（'        --flash)'，含行首缩进），
+            # 不能用裸 '--flash'：脚本第 10-12 行的用法注释里全都有这几个
+            # 字符串，裸 grep 只查注释就通过，等于没查。这和 ota-upgrade
+            # 那处 "--from-usb 被注释满足" 是同一个根因。
+            for sub in --list --mount --flash; do
+              grep -qF "        ${sub})" "$GUIDE" \
+                || { echo "::error::usb-rescue-guide lost its ${sub} dispatch branch - that part of the rescue procedure is gone"; GUIDE_BAD=$((GUIDE_BAD+1)); }
+            done
+            # 三个分发标签必须真的调起对应函数，否则标签在、实现没了，
+            # 运行时是 "show_images: not found"，比缺标签更难查。
+            # 查的是**定义**（"fn() {"）而不是调用点：调用点还在、定义没了
+            # 正是要抓的那种"看起来正常、跑起来报错"的状态。
+            for fn in show_images init_mount do_flash; do
+              grep -qF "${fn}() {" "$GUIDE" \
+                || { echo "::error::usb-rescue-guide references ${fn} but its definition is gone - runtime 'not found'"; GUIDE_BAD=$((GUIDE_BAD+1)); }
+            done
+            # 必须真的按 usb 总线判定盘，不能只按 /dev/sd* 通配。板子上
+            # /dev/sda 也可能是 NVMe/MMC 映射出来的，误判会把固件刷到
+            # 非 U 盘的设备上。判据是 /sys/block/<dev>/device 解析后落在
+            # .../usbN/... 路径下。
+            # 匹配用 '*/usb*)' 而不是裸 '/usb'：脚本第 27 行的注释里就写着
+            # "/usb"，裸串会被注释满足，等于没查（和 ota 那处假通过同源）。
+            grep -qF '*/usb*)' "$GUIDE" \
+              || { echo "::error::usb-rescue-guide no longer filters by USB bus - it could offer to flash a non-USB device"; GUIDE_BAD=$((GUIDE_BAD+1)); }
+            sh -n "$GUIDE" \
+              || { echo "::error::usb-rescue-guide has a shell syntax error - the rescue path would fail on the board"; GUIDE_BAD=$((GUIDE_BAD+1)); }
+            if [ "$GUIDE_BAD" -eq 0 ]; then
+              echo "usb-rescue-guide: --mount/--list/--flash present, USB-bus filtered, sh -n clean"
+            else
+              echo "usb-rescue-guide: $GUIDE_BAD check(s) FAILED (see ::error:: above)"
+              MISSING=$((MISSING+GUIDE_BAD))
+            fi
+          fi
+
           echo "WiFi STA guard done"
+
+          # ---- 验收脚本自己的完整性 -------------------------------------
+          # acceptance.sh 是刷完机唯一能证明"功能真的在"的东西。它一旦
+          # 被改坏（语法错、或者救援脚本那段检查被删掉），失败是完全
+          # 静默的：构建绿灯，刷完机跑验收，报"全部通过"，而实际上
+          # 它根本没检查救援脚本。所以这里既查语法，也查那两段断言还在。
+          ACC="../build-repo/scripts/acceptance.sh"
+          if [ ! -f "$ACC" ]; then
+            echo "::error::scripts/acceptance.sh missing - nothing proves the new features on the board"
+            MISSING=$((MISSING+1))
+          else
+            ACC_BAD=0
+            sh -n "$ACC" \
+              || { echo "::error::acceptance.sh has a shell syntax error"; ACC_BAD=$((ACC_BAD+1)); }
+            # 救援脚本那两段检查必须在。查的是这段代码的存在，不是某个
+            # 行内容：`for t in ota-upgrade usb-rescue-guide` 加
+            # `command -v "$t"` 就是"验收覆盖救援链"这个意图本身。
+            # 注意不要在 for 里 break —— 那是一段源码文本，查一次就够。
+            grep -qF 'for t in ota-upgrade usb-rescue-guide' "$ACC" \
+              || { echo "::error::acceptance.sh no longer verifies the rescue scripts are installed"; ACC_BAD=$((ACC_BAD+1)); }
+            # 锚定**判断语句本身**（'if command -v "$t" >/dev/null'），
+            # 不查裸 'command -v "$t"'：后者在成功信息里还有一次调用
+            # （"ok ... $(command -v "$t")"），把判断改成 which 之后
+            # 提示那行仍然满足 grep —— 实测就是这么假通过的。
+            grep -qF 'if command -v "$t" >/dev/null' "$ACC" \
+              || { echo "::error::acceptance.sh lost its command -v test - a tool that exists but is not in PATH would be reported as missing"; ACC_BAD=$((ACC_BAD+1)); }
+            # 假检查回归守卫：防「模块匹配退化成子串测试」（vfat 误命中
+            # nls_vfat）。锚定的是 modules.builtin 那段目前的正确写法
+            #   grep -qxE "${m}[.]ko|${m2}[.]ko" "$f"
+            # ⚠ 不要退回旧字面量 'grep -qE "/${m}\.ko$"'：那个正则要求前导
+            # 斜杠，而 modules.builtin 里是裸文件名（sd_mod.ko），带斜杠
+            # 永远匹配不到 —— sd_mod（编进内核）会被误报 missing。这行
+            # 曾因为锚定那个错误正则，在完全正确的 acceptance.sh 上报错。
+            # 真正的意图是「用 -x 精确匹配 .ko，不要用未锚定的子串 grep」，
+            # 所以查的是 -qxE 这个写法本身。
+            grep -qF 'grep -qxE "${m}[.]ko|${m2}[.]ko"' "$ACC" \
+              || { echo "::error::acceptance.sh module match reverted to a substring test - vfat would match nls_vfat again (expected the -qxE exact-match form)"; ACC_BAD=$((ACC_BAD+1)); }
+            if [ "$ACC_BAD" -eq 0 ]; then
+              echo "acceptance.sh: syntax clean, rescue-chain assertions present, exact .ko match kept"
+            else
+              echo "acceptance.sh: $ACC_BAD check(s) FAILED (see ::error:: above)"
+              MISSING=$((MISSING+ACC_BAD))
+            fi
+          fi
+
+          # ---- USB 存储 / boot 分区 / 调试内核 守卫 ----------------------
+          # 这一段的每一条断言都对应一个「写得像对的、实际会被 defconfig
+          # 静默丢弃」的坑。没有这些断言，配置错了构建照样绿灯，直到刷完机
+          # 插上 U 盘看不见、或者 tc 挂不上 bpf 才发现。
+          echo "### USB storage + boot partition guard ###"
+          for sym in CONFIG_PACKAGE_kmod-usb-storage \
+                     CONFIG_PACKAGE_kmod-usb-storage-uas \
+                     CONFIG_PACKAGE_kmod-scsi-core \
+                     CONFIG_PACKAGE_kmod-fs-vfat \
+                     CONFIG_PACKAGE_dosfstools; do
+            grep -q "^${sym}=y$" .config \
+              || { echo "::error::${sym} missing - U-disk rescue media cannot be built/mounted (see config/diffconfig)"; MISSING=$((MISSING+1)); }
+          done
+          # usb-storage 依赖链的底层模块必须真的被 kmod-scsi-core 拉进来,
+          # 否则 CONFIG_PACKAGE_kmod-scsi-core=y 也可能只是空壳。
+          grep -q '^CONFIG_PACKAGE_kmod-usb-storage-uas=y$' .config \
+            && echo "USB storage: usb-storage + uas + scsi-core + vfat + dosfstools"
+
+          # boot 分区（p1）尺寸。这个符号是 TARGET_KERNEL_PARTSIZE,不是
+          # TARGET_ROOTFS_PARTSIZE —— 两者极易混淆，写错了不会报错,
+          # 只会得到一个 64 MiB 的 /boot。所以断言 defconfig 之后的实际值。
+          # 注意：run: 块默认 bash -e，grep 找不到符号会返回 1 并直接让这一步
+          # 失败、看不到后面的诊断信息，所以这里用 || true 兜住，
+          # 让下面的 if 把「值为空」当成明确错误报出来。
+          KPARTSIZE=$(grep '^CONFIG_TARGET_KERNEL_PARTSIZE=' .config | cut -d= -f2 || true)
+          if [ "$KPARTSIZE" != "256" ]; then
+            echo "::error::CONFIG_TARGET_KERNEL_PARTSIZE is '${KPARTSIZE:-<unset>}', expected 256 - boot partition (p1) would stay 64 MiB and there is no room for a second kernel/rescue payload"
+            MISSING=$((MISSING+1))
+          fi
+          echo "p1 (/boot) will be ${KPARTSIZE:-<unset>} MiB"
+
+          # ---- MBR 跨度守卫 ---------------------------------------------
+          # 算法必须和 gen_rpi_sdcard_img.sh 的 ptgen -l 4096 完全一致：
+          #   -l 是 KiB => 8192 扇区 = 4 MiB 对齐单位
+          #   start = (prev_end / align + 1) * align    <- 那个 +1 是 +8 MiB 的来源
+          # 已用真实 v24.10.8 镜像逐扇区核对：ptgen(64,512) -> 8192 / 147456 /
+          # 612,368,384，与镜像 MBR 一字不差（见 docs/USB-RESCUE.md 2.1a）。
+          #
+          # ⚠ 这个守卫【不能】拿 8 GB U 盘去卡主固件。主固件的目标是 32 GB
+          # SD 卡，p2=28672 让它必然超出 8 GB —— 那是设计如此，不是错误：
+          #   256 + 28672  ->  p2 起于 264 MiB，跨度 28,936.0 MiB，卡 30,436.5 MiB
+          #   余量 1,500.5 MiB（5.0%），正好卡在 32 GB 标称容量之内（别再加了）。
+          # 救援盘是另一套独立配置（256+3072，单独构建）。所以这里只做两件事：
+          #   (1) 算出并打印主卡的跨度，卡比它大就报错（这才是真会坏的情形）；
+          #   (2) 反向断言对齐模型没漂移。救援盘能不能塞进 8 GB 由
+          #       tools/check_image_fit.py 在 PC 侧按实际镜像判定。
+          RPARTSIZE=$(grep '^CONFIG_TARGET_ROOTFS_PARTSIZE=' .config | cut -d= -f2 || true)
+          if [ -n "$KPARTSIZE" ] && [ -n "$RPARTSIZE" ]; then
+            # 纯 shell 算术，不引外部解释器：避免 heredoc 在 YAML 块标量里
+            # 因缩进被 dedent 而失效（这个坑很隐蔽，写的时候踩过一次）。
+            #   1 MiB = 2048 个 512B 扇区；ALIGN = 8192 扇区
+            ALIGN=8192
+            P1_START=$(( (0 / ALIGN + 1) * ALIGN ))
+            P1_END=$(( P1_START + KPARTSIZE * 2048 ))
+            P2_START=$(( (P1_END / ALIGN + 1) * ALIGN ))
+            SPAN=$(( (P2_START + RPARTSIZE * 2048) * 512 ))
+            SDCARD_BYTES=$(( 31166976 * 1024 ))   # 板上实测 32 GB 卡 = 30436 MiB
+            echo "MBR span: p1=${KPARTSIZE} + p2=${RPARTSIZE} -> ${SPAN} bytes ($((SPAN/1048576)) MiB; ptgen alignment adds 8 MiB, p2 starts at $((P2_START*512/1048576)) MiB)"
+            if [ "$SPAN" -gt "$SDCARD_BYTES" ]; then
+              echo "::error::MBR span ${SPAN} B exceeds the 32 GB card (${SDCARD_BYTES} B) - the partition table would point past the end of the card and sysupgrade would corrupt it. Lower CONFIG_TARGET_ROOTFS_PARTSIZE (see docs/PARTITION.md)"
+              MISSING=$((MISSING+1))
+            fi
+            # 反向断言：这个数字必须能复现真实镜像的 584.0 MiB，否则说明
+            # 对齐模型变了（上游改了 align，或 ptgen 行为变了），
+            # 此时「相加永远少算 8 MiB」这条结论本身就不成立，
+            # 必须人工回看 docs/CI-CHANGESET.md 第十三节。
+            if [ "$KPARTSIZE" = "64" ] && [ "$RPARTSIZE" = "512" ] && [ "$SPAN" != "612368384" ]; then
+              echo "::error::alignment model drifted: 64+512 now spans ${SPAN} B, expected 612,368,384 B (real v24.10.8 MBR). ptgen/align changed upstream - re-verify docs/CI-CHANGESET.md section 13"
+              MISSING=$((MISSING+1))
+            fi
+            # 主固件跨过 8 GB 是预期行为，这里只提示，不算错误：
+            # 提醒看日志的人「这个包不能直接做 8 GB 救援盘」。
+            if [ "$SPAN" -gt "8000000000" ]; then
+              echo "note: span $(((SPAN-8000000000)/1048576)) MiB over an 8 GB stick - expected for the 32 GB main-card build; the rescue stick uses its own 256+3072 config"
+            fi
+          fi
+
+          # ---- 调试内核守卫 --------------------------------------------
+          # 内核侧的 KERNEL_* 符号在 .config 里保留 KERNEL_ 前缀（
+          # include/kernel-build.mk:117 会在拷进内核 .config 时去掉前缀）,
+          # 所以这里断言的是 CONFIG_KERNEL_xxx。
+          #
+          # 刻意【不】断言 CONFIG_KERNEL_DEBUG_INFO_BTF：本仓库有意不开 BTF，
+          # 理由见 config/diffconfig 的 BTF 段（DEBUG_INFO_REDUCED 默认 y,
+          # 单独写 BTF=y 会被丢弃；强行全开会让 pahole 在 4 核 runner 上
+          # 跑很久）。若将来要开，必须同时写 REDUCED=n + BTF=y 再回来加断言。
+          echo "### debug kernel guard ###"
+          for sym in CONFIG_KERNEL_FTRACE \
+                     CONFIG_KERNEL_FUNCTION_TRACER \
+                     CONFIG_KERNEL_DYNAMIC_FTRACE \
+                     CONFIG_KERNEL_KPROBES \
+                     CONFIG_KERNEL_BPF_EVENTS \
+                     CONFIG_KERNEL_PERF_EVENTS \
+                     CONFIG_KERNEL_XDP_SOCKETS; do
+            grep -q "^${sym}=y$" .config \
+              || { echo "::error::${sym} missing - kernel debugging surface incomplete (see config/diffconfig)"; MISSING=$((MISSING+1)); }
+          done
+          # kprobe 打点是 BPF_EVENTS 的前提,两个必须同在
+          grep -q '^CONFIG_KERNEL_KPROBE_EVENTS=y$' .config \
+            || { echo "::error::CONFIG_KERNEL_KPROBE_EVENTS missing - BPF programs cannot attach to kprobes"; MISSING=$((MISSING+1)); }
+          # debugfs 是 tracefs 的宿主; ftrace 全靠它
+          grep -q '^CONFIG_KERNEL_DEBUG_FS=y$' .config \
+            || echo "::notice::CONFIG_KERNEL_DEBUG_FS not y (defaults to y; ftrace would lose its mount point)"
+
+          # ---- tc/ip variant 守卫 --------------------------------------
+          # cls_bpf/act_bpf 能不能真正挂上去,一半靠内核,一半靠 userspace。
+          # tc-tiny 里根本没有 'bpf' 字符串,所以这里必须确认 -full 生效、
+          # 且 tiny 已被显式关掉（tiny 是 DEFAULT_VARIANT,默认会自己打开）。
+          echo "### tc/ip bpf variant guard ###"
+          for sym in CONFIG_PACKAGE_ip-full CONFIG_PACKAGE_tc-full \
+                     CONFIG_PACKAGE_kmod-sched-bpf CONFIG_PACKAGE_kmod-sched-core \
+                     CONFIG_PACKAGE_bpftool-minimal CONFIG_PACKAGE_perf; do
+            grep -q "^${sym}=y$" .config \
+              || { echo "::error::${sym} missing - eBPF/XDP tooling incomplete (see config/diffconfig)"; MISSING=$((MISSING+1)); }
+          done
+          for sym in CONFIG_PACKAGE_ip-tiny CONFIG_PACKAGE_tc-tiny \
+                     CONFIG_PACKAGE_bpftool-full; do
+            if grep -q "^${sym}=y$" .config; then
+              echo "::error::${sym} is y - it must be n, otherwise two variants fight over the same ALTERNATIVES symlink (/sbin/ip, /sbin/tc)"
+              MISSING=$((MISSING+1))
+            fi
+          done
+          echo "debug kernel + tc bpf guards done"
 
           echo "Selected packages: $(grep -c '^CONFIG_PACKAGE_.*=y$' .config)"
           echo "Missing required packages: $MISSING"
@@ -335,6 +645,7 @@ jobs:
       # Replaced by: `make -k` (keep going => every broken package is reported
       # in ONE run) plus a verbose build.log uploaded as an artifact on failure.
       - name: Build firmware
+        id: build
         working-directory: openwrt
         run: |
           make -j"$(nproc)" download
@@ -348,41 +659,114 @@ jobs:
           set -e
           echo "=== make returned $rc ==="
           grep -aE "^ERROR: package/.* failed to build" build.log | sort -u || true
+
+          # 抽出一份「补丁到底有没有被应用」的证据（十几行，几十 KB 以内）。
+          # 两个产物各有用途，缺一不可：
+          #   kpatch-evidence.txt —— 小而快，always() 上传，成功也留，用来日常
+          #       回看补丁/拒绝 hunk；对着它就能秒判补丁是否落地。
+          #   build.log           —— 81 MB，只在 failure() 时上传。它是唯一
+          #       能查出「为什么红」的一手材料：run 48118935333 正是靠它把
+          #       第 11 步的误判定位成 find 命中了内核树副本。删掉这份上传，
+          #       下次再红就只剩猜测。
+          # 曾经为了省配额把 build.log 的上传换成只传这份摘要，等于把唯一
+          # 的一手证据丢了 —— 不要重犯。
+          {
+            echo "=== kpatch evidence for mt7601u ==="
+            echo "--- lines mentioning our patch / mt7601u ---"
+            grep -aE 'mt7601u|002-wifi-mt7601u' build.log | head -60 || echo "(no mt7601u lines at all)"
+            echo "--- kpatch invocations ---"
+            grep -aE 'kpatch|Applying patch' build.log | head -40 || echo "(kpatch never logged)"
+            echo "--- rejected hunks (must be empty) ---"
+            if grep -aE '\.rej|hunk .* FAILED|patch: \*\*\*' build.log | head -30; then :; else echo "(no rejected hunks - good)"; fi
+            echo "--- summary ---"
+            echo "make returned $rc"
+          } > kpatch-evidence.txt 2>&1 || true
+          wc -l kpatch-evidence.txt || true
+
           tail -n 120 build.log
           exit $rc
 
-      # Prove the mt7601u patch actually reached the compiler, not just that
-      # the file was copied into patches/. backports is extracted under
-      # build_dir/target-*/linux-*/backports-6.12.96/, and the mac80211 package
-      # applies patches/mt7601u/*.patch there before compiling. If the table in
-      # the *extracted* source still lacks 0e8d:760c, the dongle will not bind
-      # even though the build went green -- so fail loudly here instead of
-      # shipping a firmware where the second dongle is dead.
+      # Prove the mt7601u patch actually reached the COMPILER.
+      #
+      # !! HISTORY: this step failed a full run (48017788253), and the first
+      # !! explanation for it was WRONG. Here is what the log actually showed:
+      #
+      #   Applying .../patches/mt7601u/002-wifi-mt7601u-add-usb-id-0e8d-760c.patch using plaintext:
+      #   patching file drivers/net/wireless/mediatek/mt7601u/usb.c      <- patch DID apply
+      #   extracted source: build_dir/target-aarch64_cortex-a72_musl/
+      #     linux-bcm27xx_bcm2711/linux-6.6.144/.../mediatek/mt7601u/usb.c
+      #   ##[error]0e8d:760c NOT in <that file>                          <- wrong file
+      #
+      #   So the patch was fine. The bug was `find build_dir -path '*mt7601u/usb.c'`
+      #   returning, first, the copy inside the KERNEL TREE. For this target the
+      #   real path (read off run 48118935333, do not guess it) is
+      #   build_dir/target-aarch64_cortex-a72_musl/linux-bcm27xx_bcm2711/
+      #   linux-6.6.144/drivers/net/wireless/mediatek/mt7601u/usb.c.
+      #   That file is pristine (the patch is applied to the backports tree, not
+      #   the kernel tree), so the grep always failed.
+      #   `head -1` made it deterministic: whichever path sorted first won.
+      #
+      # Two lessons encoded below:
+      #   1. NEVER search build_dir globally for a filename that exists in more
+      #      than one tree -- pin the path prefix (backports) and exclude
+      #      toolchain/kernel.
+      #   2. The log line "Applying <patch> using plaintext:" plus the
+      #      following "patching file .../mt7601u/usb.c" is the strongest
+      #      evidence available: it proves kpatch actually ran AND modified
+      #      that exact file. Prefer it over any later filesystem grep.
+      #
+      # CONFIG_AUTOREMOVE is a separate matter: it really does wipe
+      # build_dir/.../backports-6.12.96/ after the package's compile: target
+      # (include/package.mk:285-290), so post-build source grepping is fragile
+      # by design. build.log is a workspace file that survives, and the .ipk
+      # under bin/targets/.../packages/ survives too. Those are what we use.
       - name: Verify mt7601u patch reached the build tree
         working-directory: openwrt
         run: |
-          echo "### mt7601u patch verification ###"
-          TP=$(grep -o 'USB_DEVICE(0x0e8d, 0x760c)' \
-                package/kernel/mac80211/patches/mt7601u/*.patch | head -1)
-          [ -n "$TP" ] || { echo "::error::patched copy in package/ lost the id"; exit 1; }
-          echo "patch file contains: $TP"
+          echo "### mt7601u patch verification (via build.log) ###"
+          [ -f build.log ] || { echo "::error::build.log missing - cannot verify the patch"; exit 1; }
 
-          SRC=$(find build_dir -path '*mt7601u/usb.c' 2>/dev/null | head -1)
-          if [ -z "$SRC" ]; then
-            echo "::error::extracted mt7601u/usb.c not found under build_dir - cannot verify the patch"
-            exit 1
-          fi
-          echo "extracted source: $SRC"
-          if grep -q '0x0e8d, 0x760c' "$SRC"; then
-            echo "OK: 0e8d:760c present in compiled source"
-            grep -n '0x0e8d, 0x760' "$SRC"
-          else
-            echo "::error::0e8d:760c NOT in $SRC - the mt7601u patch was silently dropped"
-            grep -n '0x0e8d, 0x760' "$SRC" || true
-            exit 1
-          fi
+          # 1. the hook that applies it must exist (guards against upstream drift)
+          grep -q 'PATCH_DIR)/mt7601u,mt7601u/' package/kernel/mac80211/Makefile \
+            || { echo "::error::mac80211/Makefile lost the mt7601u PatchDir hook"; exit 1; }
 
-      - name: Upload build log on failure
+          # 2. the patch file we shipped must still contain the id we expect
+          grep -q 'USB_DEVICE(0x0e8d, 0x760c)' \
+            package/kernel/mac80211/patches/mt7601u/002-wifi-mt7601u-add-usb-id-0e8d-760c.patch \
+            || { echo "::error::patched copy in package/ lost the 0e8d:760c id"; exit 1; }
+
+          # 3. THE PROOF: kpatch logged that it applied our patch, and the next
+          #    line says which file it touched. Both must be present.
+          #    `make V=s` guarantees the ApplyPatch output is in the log.
+          grep -aq 'Applying .*002-wifi-mt7601u-add-usb-id-0e8d-760c\.patch' build.log \
+            || { echo "::error::build.log has no 'Applying ...002-wifi-mt7601u...' line - the patch was never handed to kpatch (mac80211 built without PATCH_DIR?)"; exit 1; }
+          echo "OK: kpatch applied our patch"
+          grep -a 'Applying .*002-wifi-mt7601u-add-usb-id-0e8d-760c\.patch' build.log | head -2
+
+          grep -aq 'patching file drivers/net/wireless/mediatek/mt7601u/usb\.c' build.log \
+            || { echo "::error::the patch applied but did NOT touch mt7601u/usb.c - the hunk may have been dropped/rejected, so 0e8d:760c is not in the driver"; exit 1; }
+          echo "OK: the patch modified mt7601u/usb.c"
+
+          # 4. reject a "successful build" that quietly lost the driver. Use the
+          #    packaged .ipk under bin/targets (survives AUTOREMOVE), not a
+          #    build_dir grep. Its presence also means kmod-mt7601u made it into
+          #    the package output that the image consumes.
+          IPK=$(ls bin/targets/*/*/packages/kmod-mt7601u_*.ipk 2>/dev/null | head -1)
+          [ -n "$IPK" ] || { echo "::error::kmod-mt7601u ipk not produced under bin/targets/*/*/packages/ - CONFIG_PACKAGE_kmod-mt7601u did not make it into the image"; exit 1; }
+          echo "OK: kmod-mt7601u packaged at $IPK"
+          ls -lh "$IPK"
+
+      # Two artifacts on purpose:
+      #   build-log-failure  -- the FULL log (81 MB for this target). It is
+      #     the only first-hand evidence when a check fails, and it is what
+      #     saved us in run 48118935333: everything else said "patch dropped",
+      #     while that log showed kpatch applying 002 to usb.c and usb.o
+      #     being recompiled.
+      #   kpatch-evidence    -- a ~20 line grep of the same log, cheap enough
+      #     to keep for 14 days and small enough to read on a phone.
+      # upload-artifact does not overwrite across runs (it appends per-run),
+      # and both are per-run artifacts, so there is no name collision.
+      - name: Upload full build log on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
@@ -391,27 +775,90 @@ jobs:
           retention-days: 3
           if-no-files-found: ignore
 
+      - name: Upload kpatch evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: kpatch-evidence
+          path: openwrt/kpatch-evidence.txt
+          retention-days: 14
+          if-no-files-found: warn
+
       - name: Collect artifacts
         id: fw
+        # ALWAYS run: a firmware that built successfully must never be thrown
+        # away because a *verification* step was unhappy. The verification
+        # below is a diagnostic, not a build product. Previously this step ran
+        # only on success, so a false-positive in a check step silently
+        # discarded ~3 hours of compilation (run 48118935333 shipped nothing
+        # even though step [11] Build firmware had succeeded and both
+        # factory/sysupgrade images had been assembled).
+        # The image is what we came for; warnings are for the human.
+        if: ${{ always() }}
         run: |
           OUT="openwrt/bin/targets/${TARGET}/${SUBTARGET}"
           mkdir -p artifacts
           cp "$OUT"/*.img.gz artifacts/ 2>/dev/null || true
-          cp "$OUT"/*.bin artifacts/ 2>/dev/null || true
           cp "$OUT"/*.buildinfo artifacts/ 2>/dev/null || true
           cp "$OUT"/profiles.json artifacts/ 2>/dev/null || true
-          cp openwrt/.config artifacts/config.full
-          (cd artifacts && sha256sum * > sha256sums.txt)
+          cp openwrt/.config artifacts/config.full 2>/dev/null || true
+          # sha256sum on an empty dir would fail and mask the real reason, so
+          # guard it. An empty artifacts/ then makes Upload artifacts report the
+          # truth ("no files") instead of this step aborting confusingly.
+          if [ -n "$(ls -A artifacts 2>/dev/null)" ]; then
+            (cd artifacts && sha256sum * > sha256sums.txt)
+          fi
           echo "### Artifacts ###"
-          ls -lh artifacts/
-          echo "count=$(find artifacts -maxdepth 1 -type f | wc -l)" >> "$GITHUB_OUTPUT"
+          ls -lh artifacts/ || true
+          echo "count=$(find artifacts -maxdepth 1 -type f 2>/dev/null | wc -l)" >> "$GITHUB_OUTPUT"
+
+          # The image is the product. If it is missing, say so LOUDLY here --
+          # do not let `Upload artifacts` (if-no-files-found: warn) turn a
+          # missing firmware into a green job with an empty artifact. `warn`
+          # is right for "build failed, nothing to ship", wrong for "build
+          # succeeded but we lost the image".
+          #
+          # NOTE rpi-4 produces exactly these two .img.gz and NO .bin
+          # (verified against run 48118935333's log):
+          #   openwrt-bcm27xx-bcm2711-rpi-4-squashfs-factory.img.gz
+          #   openwrt-bcm27xx-bcm2711-rpi-4-squashfs-sysupgrade.img.gz
+          # So test each one by name. `[ -f "$OUT"/*.img.gz ]` is not usable:
+          # with two matches it becomes `[ -f a b ]` and errors out.
+          NFOUND=0
+          for f in "$OUT"/openwrt-*.img.gz; do
+            [ -f "$f" ] && NFOUND=$((NFOUND+1))
+          done
+          if [ "$NFOUND" -lt 1 ]; then
+            # Two very different cases; do not blur them:
+            #   build failed   -> nothing to ship, that is already reported by
+            #                     step 'Build firmware'. A second red line here
+            #                     just misleads the reader.
+            #   build succeeded -> the image MUST exist; losing it is the
+            #                     silent-green-job failure this assertion exists
+            #                     for. That one is an error.
+            if [ "${{ steps.build.outcome }}" = "success" ]; then
+              echo "::error::Build firmware reported success but no openwrt-*.img.gz exists under $OUT - the image was lost (IMAGE pipeline broke or artefacts were cleaned). This is a hard failure, not a warning."
+              exit 1
+            fi
+            echo "::warning::no image under $OUT, but step 'Build firmware' outcome was '${{ steps.build.outcome }}' - nothing to ship, see that step"
+          fi
+          echo "image files: $NFOUND"
+          # `ls` on a non-matching glob returns non-zero, which would turn
+          # this always() step red in the very case above where the build
+          # already failed -- exactly the misleading second red line the
+          # branch logic avoids. Keep it quiet.
+          ls -lh "$OUT"/openwrt-*.img.gz 2>/dev/null || true
 
       - name: Upload artifacts
+        # also always(): when the build genuinely failed there is nothing to
+        # upload, and `warn` keeps the job from reporting a second, misleading
+        # failure on top of the real one. The build step already failed loudly.
+        if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
           name: openwrt-rpi4b-${{ inputs.openwrt_ref || 'v24.10.8' }}
           path: artifacts/*
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
 
       - name: Create GitHub Release
@@ -437,13 +884,15 @@ jobs:
           key: owrt-dl-${{ inputs.openwrt_ref || 'v24.10.8' }}-${{ hashFiles('build-repo/config/diffconfig') }}
 
       - name: Job summary
+        if: ${{ always() }}
         run: |
-          echo "## OpenWRT RPi 4B build complete" >> "$GITHUB_STEP_SUMMARY"
+          echo "## OpenWRT RPi 4B build" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "- Ref: \`${{ inputs.openwrt_ref || 'v24.10.8' }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- Target: \`${TARGET}/${SUBTARGET}\` (profile: rpi-4)" >> "$GITHUB_STEP_SUMMARY"
           echo "- Artifact files: ${{ steps.fw.outputs.count }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Job result: \`${{ job.status }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
-          ls -lh artifacts/ >> "$GITHUB_STEP_SUMMARY"
+          ls -lh artifacts/ 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || echo "(no artifacts)" >> "$GITHUB_STEP_SUMMARY"
           echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
