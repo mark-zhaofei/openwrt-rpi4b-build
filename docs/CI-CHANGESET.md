@@ -95,8 +95,8 @@ extracted source: build_dir/target-aarch64_cortex-a72_musl/linux-bcm27xx_bcm2711
 ### 3.1 分区与镜像
 
 ```
-CONFIG_TARGET_KERNEL_PARTSIZE 必须 = 256   （原默认 64，bcm27xx 专用默认）
-CONFIG_TARGET_ROOTFS_PARTSIZE 必须 = 8192
+CONFIG_TARGET_KERNEL_PARTSIZE 必须 = 256    （原默认 64，bcm27xx 专用默认）
+CONFIG_TARGET_ROOTFS_PARTSIZE 必须 = 28672
 CONFIG_TARGET_ROOTFS_EXT4FS   必须不是 y
 ```
 
@@ -111,8 +111,14 @@ CONFIG_TARGET_ROOTFS_EXT4FS   必须不是 y
   **它在非交互下根本不读输入，直接取默认值继续刷写**。
   所以：不需要喂任何答案。早期文档说"Abort 默认为 YES、必须喂 `n`"是错的，
   已按上游源码更正（见 `docs/PARTITION.md` 与第十二节的复盘）。
-- ext4 必须关：`make_ext4fs -l $PARTSIZE`，PARTSIZE=8192 下 root.ext4 会是 ~8.1 GB，
+- ext4 必须关：`make_ext4fs -l $PARTSIZE`，PARTSIZE=28672 下 root.ext4 会是 ~28 GiB，
   runner 磁盘和上传都撑不住。实测历史：PARTSIZE=512 时 ext4-sysupgrade 已是 584 MiB。
+- **为什么是 28672**：`/overlay` = p2 减去 squashfs 内容，所以 overlay 大小完全由
+  PARTSIZE 决定。板上**没有任何分区工具**（`fdisk`/`parted`/`sgdisk`/`sfdisk`/
+  `resize2fs`/`resize.f2fs`/`blockdev` 全部不存在），p2 定死后只能重刷整盘才能变大，
+  不存在「先小后扩」。而 squashfs 镜像不随 PARTSIZE 长大（见 PARTITION.md），
+  所以把 28672 塞进这张 30,436.5 MiB 的卡对镜像大小是零成本。
+  余量 1,500.5 MiB（5.0%），刻意不小于 1 GiB。
 - **刻意不断言** `CONFIG_TARGET_IMAGES_GZIP=y`：它的 depends 是
   `TARGET_ROOTFS_EXT4FS || TARGET_x86 || TARGET_armsr || TARGET_malta || TARGET_loongarch64`，
   ext4 一关该符号直接不可见，断言必然失败（历史 run 36 就是这么败在第 8 步的）。
@@ -800,13 +806,13 @@ VERDICT: FITS - margin 4,293.4 MiB
 救援盘的时刻。
 
 但第一版 guard 我写错了，而且错法很典型：**拿 8 GB U 盘去卡主固件**。
-主固件 p2=8192 本来就是给 32 GB SD 卡设计的，它必然超出 8 GB ——
+主固件 p2=28672 本来就是给 32 GB SD 卡设计的，它必然超出 8 GB ——
 那是设计如此。如果按那个版本提交，**每一次正常构建都会被自己的 guard
 判成失败**，比不加 guard 更糟。修正后的职责划分：
 
 | 谁 | 判什么 | 由谁判 |
 | --- | --- | --- |
-| 主固件（p2=8192） | 跨度 ≤ 板上实测的 32 GB 卡（30,436 MiB） | `build.yml` |
+| 主固件（p2=28672） | 跨度 ≤ 板上实测的 32 GB 卡（30,436.5 MiB） | `build.yml` |
 | 救援盘（p2=3072） | 跨度 ≤ 8 GB 标称盘（7,629 MiB） | `tools/check_image_fit.py` |
 | 对齐模型是否漂移 | 64+512 必须仍是 612,368,384 B | `build.yml` |
 
@@ -827,13 +833,15 @@ VERDICT: FITS - margin 4,293.4 MiB
 
 | 配置 | 跨度 | 结果 |
 | --- | --- | --- |
-| 256 + 8192（主固件） | 8,456 MiB | `MISSING=0` + 一行 8 GB note ✓ |
+| **256 + 28672（当前主固件）** | **28,936.0 MiB** | `MISSING=0` + 一行 8 GB note ✓（余 1,500.5 MiB） |
+| 256 + 8192（上一版，已弃用） | 8,456 MiB | `MISSING=0` + 一行 8 GB note ✓ |
 | 256 + 3072（救援盘） | 3,336 MiB | `MISSING=0` ✓ |
 | 64 + 512（旧镜像） | 584 MiB | `MISSING=0` ✓ |
-| 256 + 32768（故意越界） | 33,032 MiB | `::error::` 超出 31,914,983,424 B，`MISSING=1` ✓ |
+| 256 + 32768（故意越界） | 33,032 MiB | `::error::` 超出 30,436.5 MiB，`MISSING=1` ✓ |
 
 ### 13.5 一句话备忘
 
 > 8 GB 盘 = 7,629 MiB。`256+3072` 实际要 **3,336 MiB**，
-> `256+8192` 实际要 **8,456 MiB**（超 826.6 MiB）。
+> `256+8192` 实际要 **8,456 MiB**（超 826.6 MiB），
+> `256+28672` 实际要 **28,936.0 MiB**（32 GB 卡上余 1,500.5 MiB）。
 > 相加永远少算 8 MiB，别再用相加去判容量。
