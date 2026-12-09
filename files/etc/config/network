@@ -23,34 +23,25 @@ config interface 'lan'
 # Kept separate from br-lan so the AP and eth0 stay on 192.168.1.0/24 while
 # this interface gets an address from the upstream network.
 #
-# WHY ipaddr IS SET (and why it is still proto=dhcp):
-#   The upstream here is Windows ICS (Internet Connection Sharing), whose DHCP
-#   server has a *rotating* lease pool and no MAC-binding / reservation UI.
-#   Without this, the board landed on a different address after every reboot
-#   (.47 -> .198 -> ...), and finding it meant flooding 255 pings to refill the
-#   ARP table and then matching the full MAC by hand.
+# WHY THERE IS NO `option ipaddr` HERE (it was tried and removed):
+#   netifd turns network.wwan.ipaddr into `udhcpc -r <ip>`, i.e. DHCPDISCOVER
+#   carries option 50 (Requested IP Address).  That DOES work on Windows ICS --
+#   measured: the board held 192.168.137.37 across a cold reboot with the
+#   cable unplugged -- but it encodes the WHOLE address, so it only works on
+#   exactly 192.168.137.0/24.  Join 192.168.1.0/24 or 10.20.x.x and the board
+#   asks for an address that cannot exist there; a strict server answers with
+#   NAK and retries, which delays or blocks the lease entirely.
 #
-#   `option ipaddr` is netifd's *preferred address request*: proto_dhcp.sh
-#   expands it to `udhcpc -r <ip>`, i.e. DHCPDISCOVER carries option 50
-#   (Requested IP Address). ICS honours it, so we get a stable address while
-#   still keeping a real lease (renewals, gateway, DNS all stay dynamic).
+#   The pin therefore MOVED to the interface layer: /usr/sbin/wifi-sta-failover
+#   reads the lease that actually arrived and adds a SECOND address on the
+#   same /24 with only the last octet fixed (PIN_LAST, default 37):
+#        lease 192.168.137.198/24 -> also 192.168.137.37/24
+#        lease 192.168.1.231/24   -> also 192.168.1.37/24
+#   The DHCP lease stays genuinely dynamic (so it is always valid), and the
+#   alias is what scripts and the banner point at.  Verified on hardware:
+#   both addresses coexisted (192.168.137.81 lease + 192.168.137.37 alias) and
+#   SSH worked on the alias.
 #
-#   Verified on hardware: 192.168.137.198 -> 192.168.137.37, and the default
-#   route follows (src 192.168.137.37).  THIS IS A HINT, NOT A GUARANTEE:
-#   if the upstream pool is exhausted or the address is taken, ICS may hand
-#   out something else.  That is why the durable answer is mDNS (below).
-#
-# DURABLE ANSWER - mDNS: avahi-daemon is running and publishes the hostname
-#   on every interface (including phy1-sta0), so `OpenWRT-RPi4B.local` always
-#   resolves regardless of the lease:
-#       ssh root@OpenWRT-RPi4B.local            # from Windows
-#       ping OpenWRT-RPi4B.local                # verified: -> 192.168.1.1
-#   Prefer the .local name for scripts; treat the numeric IP as an optimisation.
-#
-# The wired side is a hard fallback: br-lan is static 192.168.1.1/24, so
-# `ssh root@192.168.1.1` works the moment an Ethernet cable is plugged in,
-# no matter what the WiFi lease says.
 config interface 'wwan'
 	option proto 'dhcp'
-	option ipaddr '192.168.137.37'
 	option metric '20'
