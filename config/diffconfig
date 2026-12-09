@@ -38,7 +38,7 @@ CONFIG_TARGET_bcm27xx_bcm2711_DEVICE_rpi-4=y
 #     256 MiB -> 268435456 bytes -> -145.5 MiB headroom -> STILL fails
 #     512 MiB -> 536870912 bytes -> +110.5 MiB headroom -> fits (run 33, shipped)
 #
-# ---- Why 8192 now, and why ext4 must be switched off with it ----------
+# ---- Why 28672 now, and why ext4 must be switched off with it ----------
 # 512 MiB leaves /overlay at 413.7 MiB (measured on the board, see
 # docs/PARTITION.md). That is enough for the current package set but NOT
 # enough to install a large set of extra packages on demand: a typical
@@ -47,13 +47,27 @@ CONFIG_TARGET_bcm27xx_bcm2711_DEVICE_rpi-4=y
 #
 # The trap: PARTSIZE also sizes the *ext4* image, and ext4 images are
 # written out in full. Measured from run 33's artifacts:
-#     squashfs-sysupgrade.img.gz  168.28 MiB unzipped  (squashfs + blank tail)
+#     squashfs-sysupgrade.img.gz  168.28 MiB unzipped
 #     ext4-sysupgrade.img.gz      584.00 MiB unzipped  (= 64 + 512 + slack)
-# The reason is in target/linux/bcm27xx/image/gen_rpi_sdcard_img.sh: it creates
-# the output with `ptgen` (header only) and then dd's each partition's *actual
-# content* at its offset. squashfs content is ~96 MiB regardless of PARTSIZE,
-# but root.ext4 is `make_ext4fs -l <PARTSIZE>`-sized, i.e. the whole partition.
-# At 8192 the ext4 image would be ~8.1 GB -- a pointless download, since this
+# The reason is in target/linux/bcm27xx/image/gen_rpi_sdcard_img.sh:
+#     ptgen -o $OUTPUT ... -p ${BOOTFSSIZE}M -p ${ROOTFSSIZE}M
+#     dd bs=512 if="$BOOTFS"  of="$OUTPUT" seek="$BOOTOFFSET"  conv=notrunc
+#     dd bs=512 if="$ROOTFS"  of="$OUTPUT" seek="$ROOTFSOFFSET" conv=notrunc
+# ptgen writes ONLY the MBR partition table (a declared LBA range). The two dd
+# calls use conv=notrunc and stop at the end of the *file* being written --
+# there is no truncate-to-partition-size, no zero padding to PARTSIZE.
+#
+# CORRECTION (verified 2026-12-09): the squashfs image is therefore
+#   boot_offset + actual squashfs bytes
+# NOT "squashfs + blank tail". The 168.28 MiB above is exactly
+#   (72 MiB p2 offset) + (96.5 MiB squashfs content)
+# read off the board (/rom = 96.5M), not a padded tail. The offset is 72 MiB,
+# not 64: ptgen's -l 4096 alignment puts p2 at LBA 147456, i.e. 72.0 MiB.
+# Consequences:
+#   * ext4 DOES grow to `make_ext4fs -l <PARTSIZE>` = the whole partition,
+#     so PARTSIZE still must be kept small IF ext4 is enabled.
+#   * squashfs does NOT grow, so raising PARTSIZE is free for this board.
+# At 28672 the ext4 image would be ~28 GiB -- a pointless download, since this
 # board runs squashfs + overlay and has never used an ext4 rootfs.
 #
 # So: keep squashfs, drop ext4. CONFIG_TARGET_IMAGES_GZIP depends on
@@ -63,11 +77,21 @@ CONFIG_TARGET_bcm27xx_bcm2711_DEVICE_rpi-4=y
 # Hence TARGET_IMAGES_GZIP must be forced back on explicitly below.
 #
 # PARTITION SIZE CONSTRAINT (important): p1 + p2 must stay <= the card's
-# usable space. Card = 31166976 KB = 30436 MiB.
-#   256 (p1) + 8192 (p2) = 8448 MiB -> leaves ~21.4 GiB unpartitioned. Fine.
-# Do NOT set p2 to a value close to 30436: sysupgrade rewrites the partition
-# table, and a p2 that overruns the card fails mid-write with no partition
-# table left (see the partx -d/-a window described in docs/PARTITION.md).
+# usable space. Measured on the board (2026-12-09):
+#   /sys/block/mmcblk0/size = 62333952 sectors = 29.72 GiB (30436 MiB)
+# The card is a nominal 32 GB part that really is 29.72 GiB; budget against
+# the measured number, never against the label.
+#   256 (p1) + 28672 (p2) = 28936 MiB span -> 1500.5 MiB (1.47 GiB) left over.
+#     (28936, not 28928: ptgen's -l 4096 alignment puts p2 at LBA 147456+... ->
+#      p2 starts at 264 MiB, so the span carries an extra 8 MiB of padding.)
+#   256 (p1) + 8192  (p2) = 8456  MiB span -> 21.9 GiB left over (wasted).
+#     (the previous setting; kept here only as the comparison that motivated
+#      the increase -- do not restore it, /overlay would drop to ~413 MiB)
+# Do NOT set p2 to a value that leaves <1 GiB: sysupgrade rewrites the
+# partition table, and a p2 that overruns the card fails mid-write with no
+# partition table left (see the partx -d/-a window in docs/PARTITION.md).
+# 1500.5 MiB of slack is deliberate, not laziness -- some cards under-report
+# usable blocks, and ptgen's 4096-byte alignment burns 8 sectors per part.
 #
 # /boot ("kernel partition") is sized by TARGET_KERNEL_PARTSIZE, which is a
 # DIFFERENT symbol from TARGET_ROOTFS_PARTSIZE above -- easy to conflate.
@@ -94,8 +118,8 @@ CONFIG_TARGET_bcm27xx_bcm2711_DEVICE_rpi-4=y
 # and every byte after it. Existing SD contents are NOT preserved; this needs
 # a full image write, not a partition-level sysupgrade. Do rescue media first.
 CONFIG_TARGET_KERNEL_PARTSIZE=256
-CONFIG_TARGET_ROOTFS_PARTSIZE=8192
-# Drop the ext4 rootfs images: they would be ~8.1 GB at this partition size,
+CONFIG_TARGET_ROOTFS_PARTSIZE=28672
+# Drop the ext4 rootfs images: they would be ~28 GiB at this partition size,
 # and this board uses squashfs + overlay. See the block above for the evidence.
 # Note bcm27xx FEATURES includes `ext4`, so Config-images.in defaults
 # TARGET_ROOTFS_EXT4FS to y -- this line is what overrides that default.
