@@ -34,19 +34,31 @@ echo
 P1_WANT=256
 P2_WANT=28672
 echo "--- 1. 分区布局（p1 应为 ${P1_WANT} MiB，p2 应为 ${P2_WANT} MiB）---"
+
+# !! 只能看系统盘 mmcblk0，绝不能让 sda 覆盖它。
+# 之前的写法是 `for blk in /sys/block/mmcblk0/mmcblk0p1 /sys/block/sda/sda1`
+# 共用一个 P1_MB —— 板子上插着救援 U 盘时，sda1（64 MiB，旧 64+512 配置）
+# 会把 mmcblk0p1（256 MiB，正确）覆盖掉，于是在一个完全正确的固件上报
+# 「分区扩容没有生效」。run 45 刷完机实测踩到了这个假 FAIL。
+# 系统盘是唯一判据；U 盘只打印出来供参考，不参与判定。
 P1_MB=""
 P2_MB=""
-for blk in /sys/block/mmcblk0/mmcblk0p1 /sys/block/sda/sda1; do
+for blk in /sys/block/mmcblk0/mmcblk0p1 /sys/block/mmcblk0/mmcblk0p2; do
   [ -d "$blk" ] || continue
   sectors=$(cat "$blk/size" 2>/dev/null)
-  [ -n "$sectors" ] && P1_MB=$((sectors * 512 / 1024 / 1024))
-  echo "  $blk : ${P1_MB} MiB"
+  [ -n "$sectors" ] || continue
+  mb=$((sectors * 512 / 1024 / 1024))
+  case "$blk" in
+    */mmcblk0p1) P1_MB=$mb ;;
+    */mmcblk0p2) P2_MB=$mb ;;
+  esac
+  echo "  $blk : ${mb} MiB  (系统盘)"
 done
-for blk in /sys/block/mmcblk0/mmcblk0p2 /sys/block/sda/sda2; do
+# 插着的 U 盘只报告，不影响上面的判定
+for blk in /sys/block/sda/sda1 /sys/block/sda/sda2; do
   [ -d "$blk" ] || continue
   sectors=$(cat "$blk/size" 2>/dev/null)
-  [ -n "$sectors" ] && P2_MB=$((sectors * 512 / 1024 / 1024))
-  echo "  $blk : ${P2_MB} MiB"
+  [ -n "$sectors" ] && echo "  $blk : $((sectors * 512 / 1024 / 1024)) MiB  (U 盘，不参与判定)"
 done
 if [ -n "$P1_MB" ]; then
   if [ "$P1_MB" -ge $((P1_WANT - 6)) ] && [ "$P1_MB" -le $((P1_WANT + 6)) ]; then
@@ -240,15 +252,24 @@ echo
 
 # ---------- 3. 内核可观测性 ----------
 echo "--- 3. 内核可观测性（ftrace / kprobe / perf）---"
-if [ -d /sys/kernel/debug/tracing ]; then
-  ok "tracefs 已挂载: /sys/kernel/debug/tracing"
-  T=/sys/kernel/debug/tracing
-elif [ -d /sys/kernel/tracing ]; then
-  ok "tracefs 已挂载: /sys/kernel/tracing"
-  T=/sys/kernel/tracing
-else
+# 判据不能用 `[ -d /sys/kernel/debug/tracing ]`：这个固件里 tracefs 确实挂在
+# /sys/kernel/debug/tracing（mount 输出可见），但 `-d` 对 sysfs 上的挂载点
+# 会返回假 —— 于是脚本落到 elif 去选 /sys/kernel/tracing（那个根本没挂），
+# 接着每个 `-e`/`-s` 全部失败，最终在完全正常的板子上报
+# 「available_filter_functions 为空 / CONFIG_KERNEL_FUNCTION_TRACER 没生效」。
+# run 45 刷完机实测踩到：真实数字是 42,556 个可插桩函数，功能完全正常。
+#
+# 正确的存在性判据是「里面的文件能不能读到」，不是「目录在不在」。
+T=""
+for cand in /sys/kernel/debug/tracing /sys/kernel/tracing; do
+  if [ -r "$cand/available_tracers" ]; then
+    T=$cand
+    ok "tracefs 已挂载: $T"
+    break
+  fi
+done
+if [ -z "$T" ]; then
   bad "tracefs 未挂载 —— CONFIG_KERNEL_FTRACE 可能没生效"
-  T=""
 fi
 
 if [ -n "$T" ]; then
@@ -271,8 +292,12 @@ if [ -n "$T" ]; then
     *" function "*) ok "function tracer 可用" ;;
     *) bad "function tracer 缺失 —— CONFIG_KERNEL_FUNCTION_TRACER 没生效" ;;
   esac
-  if [ -s "$T/available_filter_functions" ]; then
-    ok "available_filter_functions 非空（$(wc -l < "$T/available_filter_functions") 个可插桩函数）"
+  # 不能用 `[ -s ... ]`：sysfs/tracefs 的伪文件 stat 报 size=0，
+  # 但读出来有 42,556 行。`-s` 判的是 stat 的大小，于是恒假。
+  # 正确做法是实际读一行出来看非空。
+  AFF_N=$(wc -l < "$T/available_filter_functions" 2>/dev/null | tr -d ' ')
+  if [ "${AFF_N:-0}" -gt 0 ]; then
+    ok "available_filter_functions 非空（${AFF_N} 个可插桩函数）"
   else
     bad "available_filter_functions 为空 —— CONFIG_KERNEL_FUNCTION_TRACER 可能没生效"
   fi
