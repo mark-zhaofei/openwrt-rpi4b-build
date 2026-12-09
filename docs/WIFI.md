@@ -150,30 +150,63 @@ ICS 的 DHCP 池会轮换，且**没有任何 MAC 绑定 / 保留地址的界面
 而且容易认错：`eth0` 是 `…:7c`、STA 是 `…:7e`，`DC-A6-32` 前缀两者共享，
 前缀匹配会拿到错的那一个。
 
-### 11.2 解法：`network.wwan.ipaddr`（DHCP 请求指定地址，仍是真租约）
+### 11.2 解法：只固定**最后一字节**，网络段从租约里推导
 
-`files/etc/config/network`：
+> **先记一个走错的方案。** 我最初用 `network.wwan.ipaddr='192.168.137.37'`。
+> netifd 会把它展开成 `udhcpc -r`（DHCPDISCOVER 带 option 50），ICS 确实接受，
+> 实测跨冷启动保持 `.37`。**但它把网段写死了**：`192.168.1.0/24`、`10.20.x.x`
+> 的热点上，板子会去请求一个在那个网段根本不存在的地址，严格的服务器回 NAK，
+> ICS 直接忽略 —— 于是又回到「地址随机」。
+> **固定网络段本身就是在错误的层做这件事。**
+
+正确做法：**只固定最后一字节（`PIN_LAST=37`），网络段从真正拿到的租约里读**，
+在 `files/usr/sbin/wifi-sta-failover` 里做：
+
+| 实际租约 | 追加的固定地址 |
+| --- | --- |
+| `192.168.137.198/24` | `192.168.137.37/24` |
+| `192.168.1.231/24` | `192.168.1.37/24` |
+| `10.20.73.17/22` | **跳过**（不是 /24，掩码推算不可靠） |
+| `172.20.5.9/24` | `172.20.5.37/24` |
+
+- DHCP 租约**完全保持动态**，所以在任何热点上都合法；
+- 固定地址是同一个接口上**第二个地址**（`scope global secondary`），
+  与租约同时存在，脚本和 banner 都指向它；
+- `network.wwan.ipaddr` 已**完全移除**，option 50 不会再毒化别人的网络；
+- 只处理 `/24`：`/22`、`/16` 上推 `<前缀>.37` 需要算掩码，而且那种网络里
+  多挂一个地址最容易撞上别人，不如老实回落到 DHCP + `find-board.sh`。
+
+### 11.2b 实测（板子 192.168.137.81 租约）
 
 ```
-config interface 'wwan'
-	option proto 'dhcp'
-	option ipaddr '192.168.137.37'
-	option metric '20'
+$ ip -4 addr show phy1-sta0
+    inet 192.168.137.81/24  scope global phy1-sta0          # DHCP 租约
+    inet 192.168.137.37/24  scope global secondary phy1-sta0 # 固定别名
 ```
 
-`ipaddr` 在 netifd 的 dhcp 协议里不是「配静态 IP」，而是
-**preferred address**：`/lib/netifd/proto/dhcp.sh` 把它展开成 `udhcpc -r`。
-实测命令行（板子上 `tr '\0' ' ' < /proc/<pid>/cmdline`）：
+从 PC 侧 `ping` 得 8 ms、`ssh root@192.168.137.37` 成功。
 
+跨网段清理（手工加了个 `192.168.1.37` 模拟切网）：
 ```
-udhcpc -p /var/run/udhcpc-phy1-sta0.pid -s /lib/netifd/dhcp.script \
-       -f -t 0 -i phy1-sta0 -r 192.168.137.37 \
-       -x hostname:OpenWRT-RPi4B -C -R -O 121
+[LOG] removed stale pin 192.168.1.37/24 from phy1-sta0 (now on 192.168.137.x)
 ```
+`192.168.137.37` 被保留。**没有这一步，从 ICS 热点切到公司 AP 后，接口上会
+挂着一个旧网段的地址，成为静默黑洞路由。**
 
-`-r` 就是 DHCPDISCOVER 里的 **option 50（Requested IP Address）**。ICS 接受它，
-于是地址稳定，同时**仍是真租约**（续租、网关、DNS 全部动态），比硬配静态
-更不容易把自己锁死（静态配错网段就彻底失联）。
+### 11.2c 两个在实机上抓到的真 bug
+
+**bug 1：碰撞检测「假通过」，把网关抢了。**
+原来的保护是 `ping -c 2 -W 1 <别名>`。这是**fail-open**：目标过滤 ICMP 就
+看起来「空闲」，丢一个包也足以判「空闲」。测试时用 `PIN_LAST=1` 正好算到
+默认网关 `192.168.137.1`，ping 没回，板子就把网关地址挂到自己身上 ——
+**整个热点链路当场瘫痪，只能断电重启**。
+改成 `pin_addr_free()`：用 ARP / `ip neigh` 在链路层问「有没有人应答」，
+并**硬性拒绝**固定 `.1` 或当前默认网关。
+
+**bug 2：`find-board.sh` 的 ping 扫描写死 `192.168.137`，到别的网段直接失效**，
+正好和这个脚本存在的意义相反。改为从本机接口地址（`ip -4 -o addr`，Windows
+上用 `ipconfig` 兜底）推导候选网段再扫；ARP 匹配改成全表按完整 MAC 查。
+同时修掉一个 `set -u` 下崩溃：失败提示里还引用了已删除的 `$STA_HINT`。
 
 ### 11.3 实测（断电重启，无网线）
 
@@ -246,3 +279,41 @@ Registering new address record for 192.168.137.37 on phy1-sta0.IPv4
 
 - 串口：GPIO14/15（`ttyS0`）115200 8N1
 - 救援盘：抽掉 SD 卡，插 USB 救援盘启动（见 `docs/USB-RESCUE.md`）
+
+### 11.7 MAC 到底固定没有？分三层，结论是「全固定」
+
+这个必须说清楚，因为 `brcmfmac` 的 STA MAC 默认确实**来自芯片随机数**，
+不 pin 的话每次开机都可能变，那样 `ipaddr`/`PIN_LAST` 全都白搭。
+
+| 层 | 值 | 来源 | 固定？ |
+| --- | --- | --- | --- |
+| eth0 / br-lan | `dc:a6:32:92:33:7c` | OTP（出厂烧写） | ✅ 硬件级 |
+| 无线 STA（`phy1-sta0`） | `dc:a6:32:92:33:7e` | `uci wireless.wifista.macaddr` | ✅ 配置级 |
+| 无线 AP（可选，默认关） | 未 pin | — | ❌ 开启时会随机 |
+
+证据（板子上实测）：
+
+```
+# eth0 的 MAC 是熔丝里来的，bootloader 通过 cmdline 注入：
+/proc/cmdline -> smsc95xx.macaddr=DC:A6:32:92:33:7C
+/proc/device-tree/serial-number -> 100000006a9e0fcc
+vcgencmd otp_dump -> 28:6a9e0fcc        # 序列号后 4 字节，与 MAC 尾段对应
+
+# 无线 STA 的 MAC 是配置 pin 的：
+uci show wireless | grep macaddr
+   wireless.wifista.macaddr='dc:a6:32:92:33:7e'
+```
+
+关键点：`dc:a6:32:92:33:7e` **不是**无线芯片自己生成的，是
+`/etc/uci-defaults/99-wifi-apsta` 里 `set wireless.wifista.macaddr` 写进去的。
+`macaddr` 是 per-interface 选项，只影响 STA 那个 BSS，不动 AP 侧、不动 eth0。
+
+> **易踩的坑**：`rpi4b-build` 的**本地工作副本**曾经落后于远端，缺少这段 pin，
+> 看上去像是「MAC 没固定」。判断标准只有一个：看**远端实际被构建的那个 commit**
+> 里的 `99-wifi-apsta` 有没有 `set wireless.wifista.macaddr`，不要看本地文件。
+> run 45 的镜像（commit `a44f4c5f910d`）是**有**的，所以这块板子的 WiFi MAC
+> 是固定的，跨重启不变。
+
+顺带说明：`dc:a6:32` 是树莓派基金会 OUI，`eth0` 的 `…:7c` 与 STA 的 `…:7e`
+**只差最后一字节**，所以任何「按前缀匹配 MAC」的做法都会认错设备 ——
+`find-board.sh` 用的是**完整 6 字节**比较。
