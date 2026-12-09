@@ -138,3 +138,111 @@ dmesg | grep "Firmware: BCM4345"
   在上游网络中通过 DHCP 获得 IP。
 - 调试通道全部通过该 IP：SSH(22) / Web 终端(7681) / LuCI(80) / gdbserver(1234)。
 - 以太网口仍桥接在 LAN（192.168.1.1），插网线时可作为带外管理通道。
+
+## 11. STA 地址固定（解决「每次开机 IP 都变」）
+
+### 11.1 问题
+
+上游是 Windows 热点（Internet Connection Sharing，`192.168.137.1`）。
+ICS 的 DHCP 池会轮换，且**没有任何 MAC 绑定 / 保留地址的界面**，所以板子
+每次重启都换地址，实测走过 `.47 → .198 → …`。找板子的老办法是
+`ping` 洪泛 254 个地址填满 ARP 表、再肉眼比对 6 字节 MAC —— 慢、吵、
+而且容易认错：`eth0` 是 `…:7c`、STA 是 `…:7e`，`DC-A6-32` 前缀两者共享，
+前缀匹配会拿到错的那一个。
+
+### 11.2 解法：`network.wwan.ipaddr`（DHCP 请求指定地址，仍是真租约）
+
+`files/etc/config/network`：
+
+```
+config interface 'wwan'
+	option proto 'dhcp'
+	option ipaddr '192.168.137.37'
+	option metric '20'
+```
+
+`ipaddr` 在 netifd 的 dhcp 协议里不是「配静态 IP」，而是
+**preferred address**：`/lib/netifd/proto/dhcp.sh` 把它展开成 `udhcpc -r`。
+实测命令行（板子上 `tr '\0' ' ' < /proc/<pid>/cmdline`）：
+
+```
+udhcpc -p /var/run/udhcpc-phy1-sta0.pid -s /lib/netifd/dhcp.script \
+       -f -t 0 -i phy1-sta0 -r 192.168.137.37 \
+       -x hostname:OpenWRT-RPi4B -C -R -O 121
+```
+
+`-r` 就是 DHCPDISCOVER 里的 **option 50（Requested IP Address）**。ICS 接受它，
+于是地址稳定，同时**仍是真租约**（续租、网关、DNS 全部动态），比硬配静态
+更不容易把自己锁死（静态配错网段就彻底失联）。
+
+### 11.3 实测（断电重启，无网线）
+
+| 项 | 值 |
+| --- | --- |
+| 重启前 | `192.168.137.37` |
+| 重启后 `uptime` | 373 s（确认是全新启动） |
+| 重启后 STA | **`192.168.137.37`（未漂移）** |
+| `eth0` | `carrier=0`、`operstate=down`（网线确实拔了） |
+| 默认路由 | `via 192.168.137.1 … src 192.168.137.37` |
+| `dropbear`/`uhttpd`/`ttyd`/`avahi` | 全部 `running` |
+
+> **这是「请求」不是「保证」**：ICS 若地址池耗尽或 `.37` 被别的设备占用，
+> 仍会分配别的地址。所以 `.37` 是**优化**，不是唯一通道 —— 见 11.4。
+
+### 11.4 三层兜底：`scripts/find-board.sh`
+
+不再依赖「记住 IP」。脚本按固定顺序探测，每个候选都用**真实 SSH 握手**
+验证（能 ping 通但拒绝 SSH 不算找到）：
+
+```
+1. 显式参数 / $BOARD_IP / ~/.ssh/config 别名 rpi4b
+2. 有线 192.168.1.1      br-lan 静态，插上网线即刻可用，与 DHCP 无关
+3. STA  .37              network.wwan.ipaddr 请求地址
+4. mDNS  OpenWRT-RPi4B.local
+5. ARP 缓存按完整 MAC    不产生任何流量
+6. ping 洪泛 + ARP       最后手段，约 10 秒
+```
+
+```bash
+sh scripts/find-board.sh          # 打印 IP
+sh scripts/find-board.sh -v       # 打印 "IP<TAB>命中方式"
+sh scripts/find-board.sh --ssh    # 打印 root@IP
+```
+
+实测：网线插着时命中「wired br-lan (static)」；网线拔掉直连「STA ipaddr
+hint」；死地址返回 1 并给出串口 / 救援盘的下一步。
+
+> **这里修掉过一个真 bug**：`ssh_probe` 原本定义在 `--probe` 分支**之后**，
+> 而 `--probe` 在函数定义前就 `return` 了，ash 没有函数提升，于是报
+> `ssh_probe: command not found`。三种场景（活/活/死）全测过才算通过。
+
+### 11.5 mDNS：可用但不该当主通道
+
+`avahi-daemon` 会在每个接口（`br-lan` 和 `phy1-sta0`）发布主机名，实测
+板子日志确实注册了两条：
+
+```
+Registering new address record for 192.168.1.1 on br-lan.IPv4
+Registering new address record for 192.168.137.37 on phy1-sta0.IPv4
+```
+
+但**在 Windows 热点下不可靠**，原因有二：
+
+1. Windows 的「移动热点 / ICS」网卡是 **Microsoft Wi-Fi Direct Virtual
+   Adapter**，不是真正的以太网适配器，Bonjour/mDNS 组播支持残缺。
+   实测 `ping OpenWRT-RPi4B.local` 时而解析、时而
+   `Ping 请求找不到主机`，`ipconfig /flushdns` 后仍然失败。
+2. `nslookup` 走的是配置的 DNS（这里是公司 DNS `192.168.20.12`），它不认识
+   `.local`，必然 NXDOMAIN。只有 OS 的 mDNS 解析器（Dnscache / Win32 API）
+   才认识 —— 所以在 Windows 上别用 `nslookup` 判断 mDNS 是否工作。
+
+结论：**mDNS 是加分项，不是保底手段**。保底靠 11.4 的第 2、3 条。
+
+`avahi-dbus-daemon` 与 `dbus` 已**显式**写进 `config/diffconfig`。它原先只是
+某个包的传递依赖，一旦上游改依赖就会静默消失 —— 不能把唯一的「按名字找板子」
+能力建在这种隐式关系上。
+
+### 11.6 串口 / 救援盘（最后的最后）
+
+- 串口：GPIO14/15（`ttyS0`）115200 8N1
+- 救援盘：抽掉 SD 卡，插 USB 救援盘启动（见 `docs/USB-RESCUE.md`）
