@@ -20,20 +20,38 @@
   Gdb    : gdbserver 0.0.0.0:1234
   Serial : GPIO14/15 (ttyS0) 115200 8N1  [rescue]
 
-  Find board IP on the upstream WiFi:
-    The board's WiFi (STA) MAC is dc:a6:32:92:33:7e (link/ether on phy0-sta0).
-    Its prefix DC-A6-32 is SHARED with eth0 (dc:a6:32:92:33:7c) -- the two
-    differ only in the last byte, so a prefix match can return either one.
-    Match the full address, not the prefix.
-    Windows: arp -a | findstr dc-a6-32-92-33-7e
-    Linux  : arp -a | grep -i dc-a6-32-92-33-7e
-    Router : look for hostname "OpenWrt" in the client list
-    Rescue : serial console GPIO14/15 (ttyS0) 115200 8N1
+  Find the board -- in this order (all verified on hardware):
 
-    This build pins the STA MAC, so the address is stable across boots:
-        option macaddr 'dc:a6:32:92:33:7e'
-    (set in /etc/uci-defaults/99-wifi-apsta). eth0 has no cable attached
-    in a WiFi-only setup, so its MAC will not appear in the ARP table.
+    1) WIRED   ssh root@192.168.1.1
+               br-lan is a STATIC address, so this works the instant an
+               Ethernet cable is plugged in, whatever the WiFi lease says.
+
+    2) STA     ssh root@192.168.137.37
+               network.wwan.ipaddr requests this address via DHCP option 50
+               (udhcpc -r). Windows ICS honours it, so the STA normally lands
+               here on every boot. Verified across a cold reboot with no cable.
+               NOTE: a request is not a guarantee -- a pool collision can still
+               move it, so treat .37 as an optimisation, not a promise.
+
+    3) arp -a | findstr dc-a6-32-92-33-7e      (Windows)
+       arp -a | grep -i dc-a6-32-92-33-7e      (Linux/macOS)
+       The WiFi (STA) MAC is dc:a6:32:92:33:7e. Its prefix DC-A6-32 is SHARED
+       with eth0 (dc:a6:32:92:33:7c) -- they differ only in the last byte, so
+       match the FULL address; a prefix match can return the wrong one.
+       eth0 only shows up here when a cable is attached.
+
+    4) mDNS    ping OpenWRT-RPi4B.local
+       Works from Linux/macOS. On Windows it is UNRELIABLE: the Mobile Hotspot
+       adapter is a Wi-Fi Direct virtual adapter with patchy mDNS multicast.
+       Also do NOT test this with `nslookup` -- that asks the configured DNS
+       server, which returns NXDOMAIN for .local by design.
+
+    5) Serial console GPIO14/15 (ttyS0) 115200 8N1  [last resort]
+       USB rescue disk: pull the SD card and boot the rescue image.
+
+    The STA MAC is pinned, so it is stable across boots:
+        option macaddr 'dc:a6:32:92:33:7e'   (/etc/uci-defaults/99-wifi-apsta)
+    scripts/find-board.sh walks all of the above for you.
 
   ROOT PASSWORD IS EMPTY BY DESIGN (debug build) -- run `passwd` if you need
   one. Do not expose this board to an untrusted network while it is empty.
