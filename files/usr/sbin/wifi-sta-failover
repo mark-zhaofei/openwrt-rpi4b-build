@@ -20,45 +20,148 @@ STA_SECTION=wifista
 SCAN_INTERVAL=30
 STA_IF=""
 
-# --- Stable address for OTA / SSH ---------------------------------------
-# The STA uplink uses DHCP, so the board's IP changes between reboots and
-# you would have to hunt for it in the router's client list every time.
-# We therefore add a SECOND, fixed address on the same interface, but only
-# when the DHCP lease is inside the subnet below. Tethering to a phone AP
-# (192.168.43.x etc.) or a different network leaves the interface untouched,
-# so this never breaks a foreign uplink.
-# Set STA_ALIAS="" to disable.
-STA_ALIAS="${STA_ALIAS:-192.168.31.92/24}"
-STA_ALIAS_SUBNET="${STA_ALIAS_SUBNET:-192.168.31.}"
+# --- Predictable address for OTA / SSH, on ANY hotspot -----------------
+# The STA uplink uses DHCP, so the lease address moves between reboots and
+# you would have to hunt for the board in the router's client list every time.
+#
+# Hard-coding the address (or its subnet) does NOT work here, because the
+# upstream changes: Windows ICS gives 192.168.137.x, the wired LAN subnet is
+# 192.168.1.x, a corporate AP gives 10.20.x.x.  A pinned 192.168.137.37 would
+# simply be rejected on the other two.
+#
+# So instead of pinning the whole address we pin only its LAST OCTET, and
+# derive the network part from the lease that actually arrived:
+#
+#     lease  192.168.137.198/24  ->  alias  192.168.137.37/24
+#     lease  192.168.1.231/24    ->  alias  192.168.1.37/24
+#     lease  10.20.73.17/22      ->  (not a /24, skipped -- see below)
+#
+# The DHCP lease stays fully dynamic (renewals, gateway, DNS are the server's
+# business); we only add a SECOND address on the same interface.  Both are
+# live at once, so nothing breaks if the router hands out a new lease.
+#
+# Only /24 prefixes are handled: deriving "<prefix>.37" from a /22 or /16
+# would need a subnet mask calculation, and those are exactly the networks
+# where an extra address is most likely to collide.  On anything that is not
+# a /24 we leave the interface alone and fall back to DHCP + find-board.sh.
+#
+# Set PIN_LAST="" to disable this entirely.
+PIN_LAST="${PIN_LAST:-37}"
 
 log() { logger -t wifi-sta-failover "$*"; }
 
 # Add the fixed alias if (and only if) the current lease is in our home
 # subnet and the address is not already taken by someone else.
+# pin_addr_free <iface> <ip> -> 0 when NOBODY owns the address, 1 when taken.
+#
+# Deliberately conservative: anything short of a clean "no reply" counts as
+# taken.  A false "taken" only costs us the pretty address (DHCP still works);
+# a false "free" hands the board a duplicate IP, which takes down the hotspot.
+pin_addr_free() {
+	local iface="$1" ip="$2" i gw
+
+	# 1. The ARP cache is authoritative if the entry is already resolved.
+	ip neigh show "$ip" dev "$iface" 2>/dev/null | grep -qE 'REACHABLE|STALE|DELAY|PERMANENT' && return 1
+
+	# 2. Force a fresh link-layer probe.  `arping` is not in the base image,
+	#    so drive the kernel: send a packet to the address (this makes the
+	#    kernel emit an ARP request even when the route is bogus) and then
+	#    look at what the neighbour table says.
+	#
+	#    BusyBox has no `arping`, but `ping -c 1` always triggers an ARP
+	#    request before it can send ICMP, and the *neighbour* entry is filled
+	#    by the ARP reply alone -- so even when ICMP is filtered, a live host
+	#    still shows up as REACHABLE/STALE.
+	ping -c 1 -W 2 "$ip" >/dev/null 2>&1
+	i=0
+	while [ "$i" -lt 4 ]; do
+		if ip neigh show "$ip" dev "$iface" 2>/dev/null \
+				| grep -qE 'REACHABLE|STALE|DELAY|PERMANENT'; then
+			return 1	# someone answered the ARP -> address is theirs
+			fi
+		i=$((i + 1))
+		sleep 1
+		ping -c 1 -W 2 "$ip" >/dev/null 2>&1
+	done
+
+	# 3. Nothing ever resolved the neighbour entry => free.
+	#    Belt and braces: also require that the address is not the gateway or
+	#    the DHCP server, which are the two that hurt most if squatted.
+	gw=$(ip route show default dev "$iface" 2>/dev/null | awk '/via/{print $3; exit}')
+	[ -n "$gw" ] && [ "$ip" = "$gw" ] && return 1
+	[ "${ip##*.}" = "1" ] && return 1	# .1 is conventionally the gateway
+
+	return 0
+}
+
 ensure_stable_alias() {
-	local iface="$1" cur ip4
-	[ -n "$STA_ALIAS" ] || return 0
-	ip4="${STA_ALIAS%/*}"
+	local iface="$1" cur cidr ip4 mask pfx alias
 
-	# Already applied?
-	ip -4 addr show dev "$iface" 2>/dev/null | grep -q "inet ${ip4}/" && return 0
+	[ -n "$PIN_LAST" ] || return 0
 
-	cur=$(ip -4 addr show dev "$iface" scope global 2>/dev/null | awk '/inet /{print $2; exit}')
-	[ -n "$cur" ] || return 0
+	# The full "addr/prefix" of the current DHCP lease, e.g. 192.168.137.198/24
+	cidr=$(ip -4 addr show dev "$iface" scope global 2>/dev/null \
+		| awk '/inet /{print $2; exit}')
+	[ -n "$cidr" ] || return 0
 
-	case "$cur" in
-		"$STA_ALIAS_SUBNET"*) ;;
-		*) return 0 ;;	# different network - do not interfere
-	esac
+	ip4=${cidr%/*}
+	mask=${cidr#*/}
 
-	# Someone else already answers on that address? Then do not squat on it.
-	if ping -c 1 -W 1 "$ip4" >/dev/null 2>&1; then
-		log "stable address $ip4 already in use by another host, skipped"
+	# Only /24 can be rewritten by simply replacing the last octet.
+	[ "$mask" = "24" ] || return 0
+
+	# Derive "<first three octets>.<PIN_LAST>".
+	pfx=${ip4%.*}
+	alias="$pfx.$PIN_LAST"
+
+	# Drop any alias left over from a DIFFERENT subnet.  Without this, moving
+	# from the ICS hotspot (192.168.137.x) to a corporate AP (10.20.x.x) would
+	# leave 192.168.137.37 attached to an interface that is no longer on that
+	# network -- a phantom route that silently blackholes traffic.
+	# Any global address on this interface whose last octet is PIN_LAST but
+	# whose network differs from the current lease prefix is stale.
+	for stale in $(ip -4 addr show dev "$iface" scope global 2>/dev/null \
+			| awk '/inet /{print $2}'); do
+		sp=${stale%/*}
+		case "$sp" in
+		"$alias"|"$ip4") continue ;;	# keep the leaf, keep the target
+		*)
+			[ "${sp##*.}" = "$PIN_LAST" ] || continue
+			[ "${sp%.*}" = "$pfx" ] && continue
+			ip addr del "$stale" dev "$iface" 2>/dev/null && \
+				log "removed stale pin $stale from $iface (now on ${pfx}.x)"
+			;;
+		esac
+	done
+
+	# Nothing to do if the lease already *is* that address.
+	[ "$alias" = "$ip4" ] && return 0
+
+	# Already applied? (idempotent: the daemon loops every 30s)
+	ip -4 addr show dev "$iface" 2>/dev/null \
+		| grep -q "inet ${alias}/24" && return 0
+
+	# Safety: never squat on an address another host already answers on.
+	#
+	# ARP probe, NOT ping.  This matters and was learned the hard way:
+	# `ping -c 2 -W 1` is unreliable for a collision test because
+	#   * the target may drop ICMP while still owning the address (firewall),
+	#   * one lost packet is enough to "prove" the address is free, and
+	#   * on this hardware a packet to a *squatted* address never comes back
+	#     at all, so ping says "free" exactly when it is not.
+	# A manual test with PIN_LAST=1 picked the DEFAULT GATEWAY, ping missed it,
+	# and the board took over 192.168.137.1 -- which killed the whole hotspot
+	# link and needed a power cycle to recover.  Never let that happen again.
+	#
+	# `ip neigh` + an explicit ARP probe gives a positive "someone is there"
+	# signal from the link layer instead of a negative from the IP layer.
+	if ! pin_addr_free "$iface" "$alias"; then
+		log "pin address $alias is taken by another host, skipped (lease: $ip4)"
 		return 0
 	fi
 
-	ip addr add "$STA_ALIAS" dev "$iface" 2>/dev/null && \
-		log "added stable address $STA_ALIAS on $iface (lease: $cur)"
+	ip addr add "$alias/24" dev "$iface" 2>/dev/null && \
+		log "added predictable address $alias/24 on $iface (lease: $cidr)"
 }
 
 # brcmfmac re-enables power save after some reassociations, which shows up
