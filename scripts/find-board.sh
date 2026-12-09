@@ -52,6 +52,11 @@ WIRED_IP="192.168.1.1"
 # hard-coding one address (that was the previous design and it only worked on
 # 192.168.137.0/24).
 PIN_LAST=37
+# Extra candidates tried after the primary one.  Must match PIN_FALLBACK in
+# files/usr/sbin/wifi-sta-failover: the board takes the first FREE address in
+# <net>.37, <net>.38, <net>.39, so searching only ".37" would miss a board
+# that fell back because a phone or printer already owns .37.
+PIN_FALLBACK=2
 MDNS_HOST="OpenWRT-RPi4B.local"
 # Bare lowercase hex, no separators.  Full address on purpose: eth0 is
 # ...:7c and the STA is ...:7e, so the DC-A6-32 prefix is ambiguous.
@@ -101,7 +106,8 @@ try() {  # try <ip> <label>
 	fi
 }
 
-# pinned_candidates -> "<prefix>.PIN_LAST" for every plausible /24 the board
+# pinned_candidates -> "<prefix>.37", "<prefix>.38", "<prefix>.39" for every
+# plausible /24 the board
 # could be on, one per line.  Sources, cheapest first:
 #
 #   1. our own default route: the source address of that route IS the subnet
@@ -134,7 +140,11 @@ pinned_candidates() {
 		case "$p" in
 		127.0.0|0.0.0|255.255.255) continue ;;
 		esac
-		echo "$p.$PIN_LAST"
+		k=0
+		while [ "$k" -le "$PIN_FALLBACK" ]; do
+			echo "$p.$((PIN_LAST + k))"
+			k=$((k + 1))
+		done
 	done
 }
 
@@ -214,7 +224,11 @@ if [ -z "$found_ip" ]; then
 	# Sweep every /24 we might be attached to.  `$POOL` used to be a single
 	# hard-coded 192.168.137; that fails outright once the board joins any
 	# other hotspot, which is the whole point of this script.
-	for pfx in $( { pinned_candidates | sed "s#.$PIN_LAST##"; } ); do
+	# Strip the last octet with parameter expansion, NOT sed: `sed "s#.$PIN_LAST##"`
+	# treats "." as a wildcard, so a prefix that itself contains "37"
+	# (192.168.137!) gets mangled into "192.168..37" and the sweep silently
+	# targets a nonexistent network.  Verified the hard way.
+	for pfx in $( { pinned_candidates | awk -F. 'NF==4{print $1"."$2"."$3}' | sort -u; } ); do
 		i=1
 		while [ "$i" -le 254 ]; do
 			# -n 1 on Windows ping, -c 1 elsewhere; both can be spammed in
@@ -239,7 +253,7 @@ if [ -z "$found_ip" ]; then
 		echo "NOT FOUND. Tried, in order:"
 		echo "  1. explicit argument / BOARD_IP / ssh alias rpi4b"
 		echo "  2. wired   $WIRED_IP          (plug an Ethernet cable into the RPi4B)"
-		echo "  3. pinned  <subnet>.$PIN_LAST       (wifi-sta-failover alias)"
+		echo "  3. pinned  <subnet>.$PIN_LAST .. <subnet>.$((PIN_LAST + PIN_FALLBACK))   (wifi-sta-failover alias)"
 		echo "  4. mDNS    $MDNS_HOST"
 		echo "  5. ARP cache for $STA_MAC"
 		echo "  6. ping sweep of every local /24 + ARP by full MAC"
