@@ -676,8 +676,26 @@ jobs:
             grep -aE 'mt7601u|002-wifi-mt7601u' build.log | head -60 || echo "(no mt7601u lines at all)"
             echo "--- kpatch invocations ---"
             grep -aE 'kpatch|Applying patch' build.log | head -40 || echo "(kpatch never logged)"
-            echo "--- rejected hunks (must be empty) ---"
-            if grep -aE '\.rej|hunk .* FAILED|patch: \*\*\*' build.log | head -30; then :; else echo "(no rejected hunks - good)"; fi
+            echo "--- rejected hunks in OUR area (must be empty) ---"
+            # Only paths that matter to us. A bare '\.rej' grep is too wide:
+            # run 45's log legitimately contains
+            #   "10 out of 13 hunks FAILED -- saving rejects to file ltmain.sh.rej"
+            # twice, from the binutils-2.42 toolchain's libtool scripts. That is
+            # a known-benign upstream patch mismatch (make still returned 0 and
+            # the whole 130-minute build succeeded), and it has nothing to do
+            # with us. Reporting it under "must be empty" makes the evidence
+            # file cry wolf, so scope the grep to the trees we actually patch.
+            REJ=$(grep -aE '\.rej|hunk .* FAILED|patch: \*\*\*' build.log \
+                   | grep -aE 'mt7601u|mac80211|backports' || true)
+            if [ -n "$REJ" ]; then
+              echo "$REJ" | head -30
+              echo "!! ^^^ REJECTED HUNKS IN OUR TREES - the patch did NOT fully apply"
+            else
+              echo "(none in mt7601u/mac80211/backports - good)"
+            fi
+            echo "--- rejected hunks elsewhere (noise, listed for completeness) ---"
+            grep -aE '\.rej|hunk .* FAILED|patch: \*\*\*' build.log \
+              | grep -avE 'mt7601u|mac80211|backports' | head -10 || true
             echo "--- summary ---"
             echo "make returned $rc"
           } > kpatch-evidence.txt 2>&1 || true
