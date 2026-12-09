@@ -280,6 +280,41 @@ Registering new address record for 192.168.137.37 on phy1-sta0.IPv4
 - 串口：GPIO14/15（`ttyS0`）115200 8N1
 - 救援盘：抽掉 SD 卡，插 USB 救援盘启动（见 `docs/USB-RESCUE.md`）
 
+### 11.6b 一次差点毁掉固件的失误：从本地副本推 diffconfig
+
+这条必须留着，因为它差点让板子被刷成一个残缺固件。
+
+推 `config/diffconfig` 时，我用的是**本地工作副本**（142 行 / 5,963 B），
+而 run 45 真正成功构建用的是 **682 行 / 36,325 B**。
+**87% 的配置被静默丢掉**，构建 #48 在 `Generate .config` 阶段报出 25 个缺失符号：
+
+```
+CONFIG_PACKAGE_kmod-usb-storage missing
+CONFIG_PACKAGE_kmod-scsi-core missing
+CONFIG_PACKAGE_dosfstools missing
+CONFIG_TARGET_KERNEL_PARTSIZE is '64', expected 256
+CONFIG_KERNEL_FTRACE missing / DYNAMIC_FTRACE / KPROBES / BPF_EVENTS / PERF_EVENTS
+CONFIG_PACKAGE_ip-full / tc-full / kmod-sched-bpf / bpftool-minimal / perf missing
+```
+
+如果当时没有这些 guard，刷出来的板子会是 **64 MiB 的 /boot**、
+没有 USB 存储与救援能力、没有任何 ftrace/eBPF 可观测性 —— 而且要等刷完连不上
+才会发现。
+
+**这是 CI 里那些「啰嗦的校验」唯一的价值所在：它把「刷错固件」变成「构建失败」。**
+
+修复做法（也是以后必须遵守的规则）：
+
+1. **绝不**从本地工作副本推 `config/**`。
+2. 从**成功构建的那次 commit** 取文件（本次是 `a44f4c5f910d`）。
+3. 只在末尾**追加**本次需要的行（后端 avahi 两行）。
+4. 推之前必查：行数对不对、`diff <成功版> <新版>` 是否**纯追加**（只有 `a` 没有 `d`）。
+
+本次修复后：697 行 / 38,348 B（sha256 `c4b1f68d…`），
+`diff` 输出只有 `682a683,697`，即除了追加的 15 行之外**零改动**。
+落地前用 Contents API 回读比对过：`ref=8bb9887d4eaf` 与 `main` 上的
+`config/diffconfig` 都是 38,348 B / 697 行 / 同一 sha256，字节级一致。
+
 ### 11.7 MAC 到底固定没有？分三层，结论是「全固定」
 
 这个必须说清楚，因为 `brcmfmac` 的 STA MAC 默认确实**来自芯片随机数**，
