@@ -46,12 +46,16 @@
 set -u
 
 WIRED_IP="192.168.1.1"
-STA_HINT="192.168.137.37"
+# The fixed alias is <lease-prefix>.37, so its network part is NOT knowable
+# up front -- it depends on which hotspot the board joined.  We therefore try
+# the last octet PIN_LAST against every subnet we can discover, instead of
+# hard-coding one address (that was the previous design and it only worked on
+# 192.168.137.0/24).
+PIN_LAST=37
 MDNS_HOST="OpenWRT-RPi4B.local"
 # Bare lowercase hex, no separators.  Full address on purpose: eth0 is
 # ...:7c and the STA is ...:7e, so the DC-A6-32 prefix is ambiguous.
 STA_MAC="dca63292337e"
-POOL="192.168.137"
 
 verbose=0
 emit="ip"
@@ -97,6 +101,43 @@ try() {  # try <ip> <label>
 	fi
 }
 
+# pinned_candidates -> "<prefix>.PIN_LAST" for every plausible /24 the board
+# could be on, one per line.  Sources, cheapest first:
+#
+#   1. our own default route: the source address of that route IS the subnet
+#      the board is reachable on (this is the common case, costs no traffic)
+#   2. every interface address we hold on a /24 -- catches the case where the
+#      board is multi-homed (wired + WiFi at once)
+#   3. the hotspot subnets we know about, as a guess when we are routing
+#      through a different NIC than the one the board sits behind
+#
+# Windows note: `ip route` is not available here, so this uses `ipconfig`
+# output through `route print` semantics.  Both `ip` (Git Bash on Windows)
+# and BusyBox `ip` print the same address lines we need, so one parser works.
+pinned_candidates() {
+	{
+		# (1)+(2): every IPv4 address this host holds
+		ip -4 -o addr show 2>/dev/null | awk '{print $4}' \
+			| sed 's#/.*##' | awk -F. 'NF==4{print $1"."$2"."$3}'
+		# Windows fallback: ipconfig lists "IPv4 Address . . . : x.x.x.x"
+		if command -v ipconfig >/dev/null 2>&1; then
+			ipconfig 2>/dev/null | tr -d '\r' \
+				| awk -F': ' '/IPv4/{gsub(/ /,"",$2); print $2}' \
+				| awk -F. 'NF==4{print $1"."$2"."$3}'
+		fi
+		# (3): known hotspot subnets, only useful as a guess
+		echo "192.168.137"
+		echo "192.168.31"
+	} | sort -u | while read -r p; do
+		[ -n "$p" ] || continue
+		# Skip obviously useless prefixes.
+		case "$p" in
+		127.0.0|0.0.0|255.255.255) continue ;;
+		esac
+		echo "$p.$PIN_LAST"
+	done
+}
+
 # ---- 1. explicit ------------------------------------------------------------
 if [ $# -ge 1 ] && [ -n "${1:-}" ]; then
 	try "$1" "argument"
@@ -113,8 +154,17 @@ fi
 # ---- 2. wired: static br-lan, immune to DHCP --------------------------------
 try "$WIRED_IP" "wired br-lan (static)"
 
-# ---- 3. STA requested-IP hint ----------------------------------------------
-try "$STA_HINT" "STA ipaddr hint"
+# ---- 3. pinned alias: <subnet>.37 on any subnet we can find ----------------
+# Candidates come from three sources, cheapest first:
+#   a. the default route's interface address (that IS the current subnet)
+#   b. every 192.168.x.1 gateway we are attached to
+#   c. the known hotspots, as a last guess
+if [ -z "$found_ip" ]; then
+	for base in $(pinned_candidates); do
+		try "$base" "pinned alias .$PIN_LAST"
+		[ -n "$found_ip" ] && break
+	done
+fi
 
 # ---- 4. mDNS ---------------------------------------------------------------
 # Windows is the awkward case: `nslookup` sends a plain DNS query to its
@@ -153,7 +203,7 @@ fi
 # ---- 5. ARP cache, full MAC ------------------------------------------------
 if [ -z "$found_ip" ]; then
 	arp_hit=$(arp -a 2>/dev/null | tr -d '\r' \
-		| grep -oE "$POOL\.[0-9]+[[:space:]]+[0-9a-fA-F:-]{11,17}" \
+		| grep -oE '\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}[[:space:]]+[0-9a-fA-F:-]{11,17}' \
 		| tr -d '-' | tr 'A-F' 'a-f' | tr -s ' ' \
 		| awk -v m="$STA_MAC" '$2==m{print $1; exit}')
 	[ -n "$arp_hit" ] && try "$arp_hit" "ARP cache (full STA MAC)"
@@ -161,17 +211,24 @@ fi
 
 # ---- 6. ping sweep to repopulate ARP, then look again ----------------------
 if [ -z "$found_ip" ]; then
-	i=1
-	while [ "$i" -le 254 ]; do
-		# -n 1 on Windows ping, -c 1 elsewhere; both are fine to spam in
-		# parallel, and we only need the ARP side-effect.
-		ping -c 1 -W 1 "$POOL.$i" >/dev/null 2>&1 &
-		i=$((i + 1))
+	# Sweep every /24 we might be attached to.  `$POOL` used to be a single
+	# hard-coded 192.168.137; that fails outright once the board joins any
+	# other hotspot, which is the whole point of this script.
+	for pfx in $( { pinned_candidates | sed "s#.$PIN_LAST##"; } ); do
+		i=1
+		while [ "$i" -le 254 ]; do
+			# -n 1 on Windows ping, -c 1 elsewhere; both can be spammed in
+			# parallel, and we only need the ARP side-effect.
+			ping -c 1 -W 1 "$pfx.$i" >/dev/null 2>&1 &
+			i=$((i + 1))
+		done
+		wait
 	done
-	wait
 	sleep 1
+	# One pass over the whole ARP table; the full-MAC match identifies the
+	# board regardless of which subnet the sweep touched.
 	arp_hit=$(arp -a 2>/dev/null | tr -d '\r' \
-		| grep -oE "$POOL\.[0-9]+[[:space:]]+[0-9a-fA-F:-]{11,17}" \
+		| grep -oE '\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}[[:space:]]+[0-9a-fA-F:-]{11,17}' \
 		| tr -d '-' | tr 'A-F' 'a-f' | tr -s ' ' \
 		| awk -v m="$STA_MAC" '$2==m{print $1; exit}')
 	[ -n "$arp_hit" ] && try "$arp_hit" "ping sweep + ARP"
@@ -182,10 +239,10 @@ if [ -z "$found_ip" ]; then
 		echo "NOT FOUND. Tried, in order:"
 		echo "  1. explicit argument / BOARD_IP / ssh alias rpi4b"
 		echo "  2. wired   $WIRED_IP          (plug an Ethernet cable into the RPi4B)"
-		echo "  3. STA hint $STA_HINT        (network.wwan.ipaddr)"
+		echo "  3. pinned  <subnet>.$PIN_LAST       (wifi-sta-failover alias)"
 		echo "  4. mDNS    $MDNS_HOST"
 		echo "  5. ARP cache for $STA_MAC"
-		echo "  6. ping sweep of $POOL.0/24"
+		echo "  6. ping sweep of every local /24 + ARP by full MAC"
 		echo
 		echo "If the board is powered but unreachable:"
 		echo "  * serial console: GPIO14/15 (ttyS0) 115200 8N1"
