@@ -26,12 +26,17 @@
                br-lan is a STATIC address, so this works the instant an
                Ethernet cable is plugged in, whatever the WiFi lease says.
 
-    2) STA     ssh root@192.168.137.37
-               network.wwan.ipaddr requests this address via DHCP option 50
-               (udhcpc -r). Windows ICS honours it, so the STA normally lands
-               here on every boot. Verified across a cold reboot with no cable.
-               NOTE: a request is not a guarantee -- a pool collision can still
-               move it, so treat .37 as an optimisation, not a promise.
+    2) PINNED  ssh root@<subnet>.37   e.g. 192.168.137.37, 10.20.4.37
+               Only the LAST octet is fixed. wifi-sta-failover reads the DHCP
+               lease that actually arrived and adds a SECOND address on the
+               same /24 with the last octet pinned to 37:
+                   lease 192.168.137.x -> also 192.168.137.37
+                   lease 192.168.1.x   -> also 192.168.1.37
+               The lease stays dynamic (always valid on any hotspot); the
+               alias is the predictable one. This replaced an earlier design
+               that pinned the WHOLE address via DHCP option 50 -- that only
+               worked on one /24 and broke on every other hotspot.
+               Verify: ip -4 addr show phy1-sta0   (look for "secondary")
 
     3) arp -a | findstr dc-a6-32-92-33-7e      (Windows)
        arp -a | grep -i dc-a6-32-92-33-7e      (Linux/macOS)
