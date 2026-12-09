@@ -28,23 +28,55 @@ echo "  启动介质  : $(grep -o 'root=[^ ]*' /proc/cmdline 2>/dev/null | head 
 echo "  运行时长  : $(cat /proc/uptime 2>/dev/null | awk '{printf "%d 分钟", $1/60}')"
 echo
 
-# ---------- 1. 分区布局（p1 应为 256 MiB） ----------
-echo "--- 1. 分区布局（p1 应从 64 变 256 MiB）---"
+# ---------- 1. 分区布局（p1 = 256 MiB，p2 = 28672 MiB） ----------
+# 断言的期望值必须跟 config/diffconfig 里的 CONFIG_TARGET_*_PARTSIZE 一致，
+# 否则脚本会在正确的镜像上报 FAIL。改配置时这里要同步改。
+P1_WANT=256
+P2_WANT=28672
+echo "--- 1. 分区布局（p1 应为 ${P1_WANT} MiB，p2 应为 ${P2_WANT} MiB）---"
 P1_MB=""
+P2_MB=""
 for blk in /sys/block/mmcblk0/mmcblk0p1 /sys/block/sda/sda1; do
   [ -d "$blk" ] || continue
   sectors=$(cat "$blk/size" 2>/dev/null)
   [ -n "$sectors" ] && P1_MB=$((sectors * 512 / 1024 / 1024))
   echo "  $blk : ${P1_MB} MiB"
 done
+for blk in /sys/block/mmcblk0/mmcblk0p2 /sys/block/sda/sda2; do
+  [ -d "$blk" ] || continue
+  sectors=$(cat "$blk/size" 2>/dev/null)
+  [ -n "$sectors" ] && P2_MB=$((sectors * 512 / 1024 / 1024))
+  echo "  $blk : ${P2_MB} MiB"
+done
 if [ -n "$P1_MB" ]; then
-  if [ "$P1_MB" -ge 250 ] && [ "$P1_MB" -le 260 ]; then
-    ok "p1 = ${P1_MB} MiB (CONFIG_TARGET_KERNEL_PARTSIZE=256 生效)"
+  if [ "$P1_MB" -ge $((P1_WANT - 6)) ] && [ "$P1_MB" -le $((P1_WANT + 6)) ]; then
+    ok "p1 = ${P1_MB} MiB (CONFIG_TARGET_KERNEL_PARTSIZE=${P1_WANT} 生效)"
   else
-    bad "p1 = ${P1_MB} MiB，期望 256。分区扩容没有生效"
+    bad "p1 = ${P1_MB} MiB，期望 ${P1_WANT}。分区扩容没有生效（镜像没刷，或还是旧固件）"
   fi
 else
   warn "找不到启动盘 p1，跳过"
+fi
+# p2 才是真正决定能用多少空间的那个分区：overlay 住在这里。
+if [ -n "$P2_MB" ]; then
+  if [ "$P2_MB" -ge $((P2_WANT - 16)) ] && [ "$P2_MB" -le $((P2_WANT + 16)) ]; then
+    ok "p2 = ${P2_MB} MiB (CONFIG_TARGET_ROOTFS_PARTSIZE=${P2_WANT} 生效)"
+  else
+    bad "p2 = ${P2_MB} MiB，期望 ${P2_WANT}。overlay 会被卡在 ${P2_MB} MiB 以内"
+  fi
+else
+  warn "找不到 p2，跳过"
+fi
+# overlay 实际可用空间：这才是「能不能装东西」的最终答案。
+OV_MB=$(df -m /overlay 2>/dev/null | awk 'NR==2{print $2}')
+if [ -n "$OV_MB" ]; then
+  if [ "$OV_MB" -ge 20000 ]; then
+    ok "overlay 可用 ${OV_MB} MiB（约 $((OV_MB / 1024)) GiB）"
+  else
+    bad "overlay 只有 ${OV_MB} MiB —— 装不下 docker 镜像/第三方插件（期望 >= 20000）"
+  fi
+else
+  warn "读不到 /overlay 的 df，跳过"
 fi
 echo
 echo "  当前分区表："
@@ -61,20 +93,47 @@ echo "--- 2. USB 存储支持（U 盘救援盘的前提）---"
 # 精确匹配 <mod>.ko，不能只 grep 子串：
 #   sd_mod  会同时命中 sd_mod.ko 和别的名字里带 sd_mod 的东西；
 #   vfat    只 grep 子串会命中 nls_vfat（那是 codepage 模块，不是文件系统）。
-# 顺序很重要：先看 lsmod（=m 且已加载），再看 modules.builtin（=y 直接编进内核），
-# 最后才去 modules.dep 里找 .ko 是否随镜像发布（=m 但还没加载，插盘时 AutoProbe 会拉）。
+# 顺序：先 /sys/module（内核自己建的目录，加载/内建都有，不需要任何用户态工具），
+# 再找 .ko 文件（=m 但还没加载，插盘时 AutoProbe 会拉），最后 modules.builtin（=y）。
 has_mod() {
   m=$1
-  if lsmod 2>/dev/null | awk '{print $1}' | grep -qx "$m"; then
-    echo loaded; return
+  # /sys/module/<name> is created by the kernel itself whenever a module is
+  # loaded OR built in. It needs no userland tool at all, which matters here:
+  # this firmware ships **no lsmod** (verified on the board: `command -v lsmod`
+  # is empty), so any lsmod-based check silently takes the "not loaded"
+  # branch and reports a false FAIL.
+  #
+  # That is exactly what happened on 2026-09-09: usb_storage / scsi_mod / sd_mod
+  # were all loaded (/sys/module/usb_storage existed, and dmesg showed
+  # "USB Mass Storage device detected" + "scsi host0"), yet the script said
+  # "缺少模块" three times because lsmod did not exist.
+  # Never use lsmod as the primary test here.
+  [ -d "/sys/module/$m" ] && { echo loaded; return; }
+  # Module files on disk: covers "=m but not yet loaded" (AutoProbe pulls it
+  # in when the stick is plugged). Search by basename, not by full path —
+  # modules.dep lines can be 'kernel/.../usb-storage.ko:' and the dash/underscore
+  # spelling differs between the file name and the module name.
+  if find /lib/modules -name "${m}.ko" 2>/dev/null | grep -q .; then
+    echo available; return
   fi
+  # Alternate spelling: kernel module file uses '-' where /sys/module uses '_'.
+  m2=$(echo "$m" | tr '_' '-')
+  if [ "$m2" != "$m" ] && find /lib/modules -name "${m2}.ko" 2>/dev/null | grep -q .; then
+    echo available; return
+  fi
+  # Built into the kernel image (no .ko file at all).
+  #
+  # modules.builtin holds BARE FILE NAMES, one per line, with NO leading slash:
+  #     sd_mod.ko
+  #     usb-storage.ko
+  # (modules.dep is the one that uses 'kernel/drivers/.../sd_mod.ko:'.)
+  # An earlier version matched "/${m}.ko$" here -- that requires a slash, so it
+  # never matched, and every builtin module was reported as missing. sd_mod is
+  # builtin in this firmware, which is why /sys/block/sda works at all while the
+  # script claimed sd_mod was absent.
   for f in /lib/modules/*/modules.builtin; do
     [ -f "$f" ] || continue
-    if grep -qE "/${m}\.ko$" "$f"; then echo builtin; return; fi
-  done
-  for f in /lib/modules/*/modules.dep; do
-    [ -f "$f" ] || continue
-    if grep -qE "/${m}\.ko:" "$f"; then echo available; return; fi
+    if grep -qxE "${m}[.]ko|${m2}[.]ko" "$f"; then echo builtin; return; fi
   done
   echo missing
 }
@@ -338,7 +397,7 @@ usb_has() {
 
 if usb_has '0e8d:760c'; then
   ok "检测到 0e8d:760c (MT7601U)"
-  if lsmod 2>/dev/null | grep -q mt7601u || [ -d /sys/module/mt7601u ]; then
+  if [ -d /sys/module/mt7601u ] || find /lib/modules -name "mt7601u.ko" 2>/dev/null | grep -q .; then
     ok "mt7601u 驱动已加载"
     if command -v iw >/dev/null 2>&1 && iw dev 2>/dev/null | grep -q 'Interface'; then
       ok "已创建无线接口"
@@ -357,7 +416,7 @@ fi
 
 if usb_has '0e8d:7612'; then
   ok "检测到 0e8d:7612 (MT7612U，可做 AP)"
-  if lsmod 2>/dev/null | grep -q mt76x2u || [ -d /sys/module/mt76x2u ]; then
+  if [ -d /sys/module/mt76x2u ] || find /lib/modules -name "mt76x2u.ko" 2>/dev/null | grep -q .; then
     ok "mt76x2u 驱动已加载"
   else
     bad "mt76x2u 驱动未加载 —— CONFIG_PACKAGE_kmod-mt76x2u 没生效"
@@ -377,7 +436,7 @@ else
 fi
 
 echo "  板载 brcmfmac："
-if lsmod 2>/dev/null | grep -q brcmfmac || [ -d /sys/module/brcmfmac ]; then
+if [ -d /sys/module/brcmfmac ] || find /lib/modules -name "brcmfmac.ko" 2>/dev/null | grep -q .; then
   ok "brcmfmac 已加载"
 else
   bad "brcmfmac 未加载 —— 板载 WiFi 不可用"
